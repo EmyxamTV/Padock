@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { sixmHealth } from './sixm.js';
 import path from 'node:path';
 import { stat } from 'node:fs/promises';
 import Fastify from 'fastify';
@@ -61,10 +62,11 @@ const serverPackSchema = z.object({
   algorithm: z.enum(['sha1', 'md5']),
 });
 const createSchema = z.object({
+  optimization: z.object({ profile: z.enum(['manual', 'balanced', 'low-load']), viewDistance: z.number().int().min(2).max(32).optional(), simulationDistance: z.number().int().min(2).max(32).optional() }).optional(),
   id: idSchema,
   name: z.string().min(2).max(40),
-  platform: z.enum(['minecraft', 'steamcmd']).default('minecraft'),
-  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD']),
+  platform: z.enum(['minecraft', 'steamcmd', 'sixm']).default('minecraft'),
+  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD', 'SIXM']),
   version: z.string().min(1).max(30),
   memoryMb: z.number().int().min(1024).max(65536),
   cpuPercent: z.number().int().min(10).max(1600),
@@ -86,7 +88,10 @@ const createSchema = z.object({
   serverPack: serverPackSchema.optional(),
 })
   .refine((value) => value.platform !== 'steamcmd' || value.software === 'STEAMCMD' && Boolean(value.steam), { message: 'Configuration SteamCMD incomplète.', path: ['steam'] })
-  .refine((value) => value.platform !== 'minecraft' || value.software !== 'STEAMCMD' && !value.steam, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'minecraft' || !['STEAMCMD', 'SIXM'].includes(value.software) && !value.steam, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'sixm' || value.software === 'SIXM' && !value.steam && !value.optimization
+    && value.ports.length === 1 && value.ports[0]?.protocol === 'tcp' && value.ports[0].hostPort === value.port && value.ports[0].internalPort === value.port,
+    { message: 'Configuration ou port SixM invalide.', path: ['ports'] })
   .refine((value) => !value.serverPack || value.platform === 'minecraft' && ['FABRIC', 'FORGE', 'NEOFORGE'].includes(value.software), { message: 'Les modpacks nécessitent Fabric, Forge ou NeoForge.', path: ['software'] })
   .refine((value) => value.software !== 'CUSTOM' || !value.serverPack, { message: 'Un jar personnalisé est incompatible avec un server pack.', path: ['serverPack'] })
   .refine((value) => !gatewayEnabled || value.ports.every((item) => item.hostPort !== gatewayPort), { message: `Le port ${gatewayPort} est réservé à la passerelle Minecraft.`, path: ['ports'] });
@@ -95,6 +100,7 @@ app.get('/v1/health', async () => {
   let dockerReady = true;
   try { await docker.health(); } catch { dockerReady = false; }
   return {
+    sixm: sixmHealth(),
     ok: true, docker: dockerReady, hostname: os.hostname(), version: '1.0.0', sftp: { enabled: sftpEnabled, port: sftpPort }, curseForge: { configured: Boolean(curseForgeApiKey) }, gateway: { enabled: gatewayEnabled, port: gatewayPort },
     backups: { remoteConfigured: objectStore.configured }, memory: { total: os.totalmem(), free: os.freemem() },
     cpu: { cores: os.cpus().length, load: os.loadavg() },
@@ -163,6 +169,18 @@ app.put('/v1/servers/:id/crash-policy', async (request, reply) => {
   const parsed = z.object({ enabled: z.boolean(), maxRestarts: z.number().int().min(0).max(20) }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Politique de crash invalide.' });
   await docker.updateCrashPolicy(id, parsed.data); return { ok: true };
+});
+
+app.get('/v1/servers/:id/optimization', async (request, reply) => {
+  const id = parseId(request.params, reply); if (!id) return;
+  return docker.optimization(id);
+});
+
+app.put('/v1/servers/:id/optimization', async (request, reply) => {
+  const id = parseId(request.params, reply); if (!id) return;
+  const parsed = z.object({ profile: z.enum(['manual', 'balanced', 'low-load']), viewDistance: z.number().int().min(2).max(32).optional(), simulationDistance: z.number().int().min(2).max(32).optional() }).safeParse(request.body);
+  if (!parsed.success) return reply.code(400).send({ error: 'Profil invalide.' });
+  return docker.configureOptimization(id, parsed.data);
 });
 
 app.get('/v1/servers/:id/stats', async (request, reply) => {
@@ -349,6 +367,7 @@ app.post('/v1/servers/:id/content/modpack', async (request, reply) => {
   const parsed = z.object({ software: z.enum(['FABRIC', 'FORGE', 'NEOFORGE']), version: z.string().min(1).max(30), memoryMb: z.number().int().min(1024).max(65536).optional(), serverPack: serverPackSchema }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Modpack CurseForge invalide.' });
   if (await docker.status(id) !== 'stopped') return reply.code(409).send({ error: 'Arrêtez le serveur avant de changer de modpack.' });
+  if (await docker.platform(id) !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
   const installedPack = await files.installServerPack(id, parsed.data.serverPack.fileId, parsed.data.serverPack.url, parsed.data.serverPack.filename, parsed.data.serverPack.hash, parsed.data.serverPack.algorithm);
   await docker.configureCurseForgeServerPack(id, { software: parsed.data.software, version: parsed.data.version, memoryMb: parsed.data.memoryMb, relativePath: installedPack.path, projectId: parsed.data.serverPack.projectId, fileId: parsed.data.serverPack.fileId, filename: parsed.data.serverPack.filename });
   return { ok: true };
@@ -366,7 +385,7 @@ app.post('/v1/servers/:id/:action', async (request, reply) => {
   const id = parseId(request.params, reply); if (!id) return;
   const action = (request.params as { action: string }).action;
   if (!['start', 'stop', 'restart', 'kill'].includes(action)) return reply.code(404).send({ error: 'Action inconnue.' });
-  if (action === 'start' || action === 'restart') await files.ensureServerPort(id, MINECRAFT_INTERNAL_PORT);
+  if ((action === 'start' || action === 'restart') && await docker.platform(id) === 'minecraft') await files.ensureServerPort(id, MINECRAFT_INTERNAL_PORT);
   await docker.action(id, action as 'start' | 'stop' | 'restart' | 'kill');
   return { ok: true };
 });

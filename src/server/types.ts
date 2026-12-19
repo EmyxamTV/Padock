@@ -1,5 +1,5 @@
-export type ServerSoftware = 'PAPER' | 'VANILLA' | 'PURPUR' | 'FABRIC' | 'FORGE' | 'NEOFORGE' | 'CUSTOM' | 'STEAMCMD';
-export type ServerPlatform = 'minecraft' | 'steamcmd';
+export type ServerSoftware = 'PAPER' | 'VANILLA' | 'PURPUR' | 'FABRIC' | 'FORGE' | 'NEOFORGE' | 'CUSTOM' | 'STEAMCMD' | 'SIXM';
+export type ServerPlatform = 'minecraft' | 'steamcmd' | 'sixm';
 export type ServerPortProtocol = 'tcp' | 'udp';
 
 export interface ServerPort {

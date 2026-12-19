@@ -24,7 +24,7 @@ const agent = createServer(async (request, response) => {
     return;
   }
   if (request.url === '/v1/health') {
-    response.end(JSON.stringify({ ok: true, docker: true, hostname: 'steam-node', version: 'test', memory: { total: 32 * 1024 ** 3, free: 24 * 1024 ** 3 }, cpu: { cores: 8, load: [0, 0, 0] } }));
+    response.end(JSON.stringify({ ok: true, docker: true, sixm: { ready: true }, hostname: 'steam-node', version: 'test', memory: { total: 32 * 1024 ** 3, free: 24 * 1024 ** 3 }, cpu: { cores: 8, load: [0, 0, 0] } }));
     return;
   }
   if (request.method === 'POST' && request.url === '/v1/servers') {
@@ -48,6 +48,7 @@ const agent = createServer(async (request, response) => {
 try {
   await new Promise((resolve) => agent.listen(agentPort, '127.0.0.1', resolve));
   const allocations = Array.from({ length: 5 }, (_, index) => ({ id: `alloc00${index}`, nodeId: 'local001', ip: '0.0.0.0', port: 30000 + index }));
+  allocations.push({ id: 'ade01234', nodeId: 'local001', ip: '0.0.0.0', port: 30122 });
   await writeFile(path.join(root, 'panel.json'), JSON.stringify({
     users: [{ id: 'a11d0001', username: 'admin', email: 'admin@padock.local', role: 'admin', permissions: [], passwordHash: scryptSync(password, salt, 64).toString('hex'), salt, createdAt: new Date().toISOString() }],
     roles: [],
@@ -164,6 +165,18 @@ try {
   assert.equal(invalidRange.status, 409);
   assert.match(invalidRange.body.error, /contigu/);
 
+  const sixm = { name: 'SixM Test', platform: 'sixm', software: 'SIXM', nodeId: 'local001', memoryMb: 2048 };
+  for (const invalid of [{ platform: 'minecraft' }, { software: 'PAPER' }, { steamGameId: 'rust' }, { subdomain: 'test' }, { optimizationProfile: 'balanced' }]) {
+    assert.equal((await call('/api/servers', { method: 'POST', cookie, body: { ...sixm, ...invalid } })).status, 400);
+  }
+  const created = await call('/api/servers', { method: 'POST', cookie, body: sixm });
+  assert.equal(created.status, 202);
+  await waitFor(async () => createdServer?.id === created.body.id, 5000);
+  assert.deepEqual(createdServer.ports, [{ name: 'SixM', internalPort: 30122, hostPort: 30122, protocol: 'tcp', allocationId: 'ade01234' }]);
+  assert.equal(createdServer.optimization, undefined);
+  assert.equal(createdServer.steam, undefined);
+  assert.equal((await call('/api/servers', { method: 'POST', cookie, body: { ...sixm, port: 30122 } })).status, 409);
+  console.log('SixM API: platform validation, port selection and agent payload passed.');
   console.log('SteamCMD smoke test passed: catalog, multi-port allocation and agent payload work.');
 } finally {
   if (child && !child.killed) child.kill();

@@ -1,5 +1,7 @@
 # Padock
 
+[Créer un serveur SixM avec Dokploy](SIXM.md)
+
 Padock est un panel d'hébergement de serveurs de jeu inspiré de l'architecture de Pterodactyl. Le Panel central gère les comptes et les instances, tandis qu'un agent léger installé sur chaque nœud Linux contrôle Docker, les processus et les fichiers.
 
 ## État actuel

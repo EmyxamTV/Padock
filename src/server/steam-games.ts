@@ -15,6 +15,7 @@ export interface SteamGamePreset {
   startupCommand: string;
   ports: SteamGamePortPreset[];
   recommendedMemoryMb: number;
+  recommendedCpuPercent: number;
   recommendedDiskMb: number;
 }
 
@@ -29,6 +30,7 @@ export const steamGames: SteamGamePreset[] = [
       { name: 'Jeu', internalPort: 27017, allocationOffset: 0, protocol: 'udp' },
     ],
     recommendedMemoryMb: 8192,
+    recommendedCpuPercent: 400,
     recommendedDiskMb: 30720,
   },
   {
@@ -42,6 +44,7 @@ export const steamGames: SteamGamePreset[] = [
       { name: 'Requêtes Steam', internalPort: 28016, allocationOffset: 1, protocol: 'udp' },
     ],
     recommendedMemoryMb: 12288,
+    recommendedCpuPercent: 400,
     recommendedDiskMb: 30720,
   },
   {
@@ -55,6 +58,7 @@ export const steamGames: SteamGamePreset[] = [
       { name: 'Jeu UDP', internalPort: 27015, allocationOffset: 0, protocol: 'udp' },
     ],
     recommendedMemoryMb: 4096,
+    recommendedCpuPercent: 200,
     recommendedDiskMb: 15360,
   },
   {
@@ -70,6 +74,7 @@ export const steamGames: SteamGamePreset[] = [
       { name: 'Steam UDP secondaire', internalPort: 26902, allocationOffset: 2, protocol: 'udp' },
     ],
     recommendedMemoryMb: 8192,
+    recommendedCpuPercent: 400,
     recommendedDiskMb: 30720,
   },
 ];

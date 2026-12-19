@@ -109,8 +109,10 @@ export function App() {
       }
     });
     socket.on('notification:new', (notification: PanelNotification) => setNotifications((current) => [notification, ...current.filter((item) => item.id !== notification.id)].slice(0, 100)));
-    const timer = window.setInterval(() => { void loadCoreData(); void loadOperationsData(); }, 30000);
-    return () => { window.clearInterval(timer); if (terminalRefresh) window.clearTimeout(terminalRefresh); socket.disconnect(); };
+    const refreshVisible = () => { if (!document.hidden) { void loadCoreData(); void loadOperationsData(); } };
+    const timer = window.setInterval(refreshVisible, 30000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', refreshVisible); if (terminalRefresh) window.clearTimeout(terminalRefresh); socket.disconnect(); };
   }, [auth, me?.id, loadCoreData, loadOperationsData]);
 
   useEffect(() => {
@@ -134,6 +136,7 @@ export function App() {
         name: form.get('name'), platform: form.get('platform'), software: form.get('software'), version: form.get('version'), steamGameId: form.get('steamGameId') || undefined, nodeId: form.get('nodeId'), ownerId: form.get('ownerId'),
         memoryMb: Number(form.get('memoryMb')), cpuPercent: Number(form.get('cpuPercent')), diskMb: Number(form.get('diskMb')),
         allocationId: form.get('allocationId'), subdomain: subdomain || undefined,
+        optimizationProfile: form.get('optimizationProfile') || 'manual',
         modpack: modpackProjectId > 0 && modpackSlug ? { projectId: modpackProjectId, slug: modpackSlug } : undefined,
       }) });
       setServers((current) => [...current, server]); setCreating(false); setCreateError(''); setSelectedId(server.id);

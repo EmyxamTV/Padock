@@ -3,6 +3,7 @@ import { io, type Socket } from 'socket.io-client';
 import { api, upload, type AuditEntry, type BackupEntry, type CurseForgeProject, type FileEntry, type GatewayStatus, type MetricSample, type NodeRecord, type PanelJob, type Server, type ServerPermission, type ServerSchedule, type ServerStats, type SftpAccount, type SftpAccountsResponse, type UserDirectoryEntry, type UserRecord } from '../api';
 import { formatMemory } from '../App';
 import { serverDiagnostic, serverStatusLabels } from '../server-status';
+import { OptimizationPanel } from './OptimizationPanel';
 
 type ServerTab = 'console' | 'monitoring' | 'files' | 'content' | 'settings' | 'backups' | 'schedules' | 'sftp' | 'activity';
 
@@ -13,6 +14,7 @@ export function ServerDetail({ server, gateway, nodes, users, onChanged, onDelet
   const [consoleError, setConsoleError] = useState('');
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [tab, setTab] = useState<ServerTab>('console');
+  const [optimizationRevision, setOptimizationRevision] = useState(0);
   const [stats, setStats] = useState<ServerStats>({ cpuPercent: 0, memoryBytes: 0, memoryLimitBytes: 0, networkRxBytes: 0, networkTxBytes: 0, diskBytes: 0 });
   const endRef = useRef<HTMLDivElement>(null);
   const pendingLinesRef = useRef<string[]>([]);
@@ -56,8 +58,21 @@ export function ServerDetail({ server, gateway, nodes, users, onChanged, onDelet
 
   useEffect(() => {
     if (!canConsole) return;
-    const load = () => api<ServerStats>(`/api/servers/${server.id}/stats`).then((next) => setStats((current) => sameStats(current, next) ? current : next)).catch(() => undefined);
-    void load(); const timer = window.setInterval(load, server.status === 'running' || server.status === 'starting' ? 5000 : 30000); return () => window.clearInterval(timer);
+    let active = true;
+    let loading = false;
+    const load = async () => {
+      if (document.hidden || loading || !active) return;
+      loading = true;
+      try {
+        const next = await api<ServerStats>(`/api/servers/${server.id}/stats`);
+        if (active) setStats((current) => sameStats(current, next) ? current : next);
+      } catch { /* Keep the latest sample during a temporary disconnect. */ }
+      finally { loading = false; }
+    };
+    void load();
+    const timer = window.setInterval(load, server.status === 'running' || server.status === 'starting' ? 5000 : 30000);
+    document.addEventListener('visibilitychange', load);
+    return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', load); };
   }, [server.id, server.status, canConsole]);
 
   useEffect(() => {
@@ -102,7 +117,7 @@ export function ServerDetail({ server, gateway, nodes, users, onChanged, onDelet
   const rustStartupComplete = server.steam?.presetId === 'rust' && lines.some((line) => /Server startup complete/i.test(line));
   return <div className="detail">
     <div className="detail-summary">
-      <div className="detail-state"><span className={`status-orb ${server.status}`} /><div><span className={`badge ${server.status}`}>{statusLabel}</span><p>{server.platform === 'steamcmd' ? `${server.steam?.gameName ?? server.version} · SteamCMD` : server.software === 'CUSTOM' ? 'Jar personnalisé' : `${server.software} ${server.version}`}</p></div></div>
+      <div className="detail-state"><span className={`status-orb ${server.status}`} /><div><span className={`badge ${server.status}`}>{statusLabel}</span><p>{server.platform === 'sixm' ? 'SixM · TCP' : server.platform === 'steamcmd' ? `${server.steam?.gameName ?? server.version} · SteamCMD` : server.software === 'CUSTOM' ? 'Jar personnalisé' : `${server.software} ${server.version}`}</p></div></div>
       <div className="detail-metrics live-metrics"><div><small>CPU</small><strong>{stats.cpuPercent.toFixed(1)}%</strong></div><div><small>RAM</small><strong>{formatBytes(stats.memoryBytes)} / {formatMemory(server.memoryMb)}</strong></div><div><small>DISQUE</small><strong>{formatBytes(stats.diskBytes)} / {formatMemory(server.diskMb)}</strong></div><div><small>RÉSEAU ↓ / S</small><strong>{formatBytes(stats.networkRxBytes)}/s</strong></div><div><small>ADRESSE</small><button className="copy-address" onClick={copyAddress}>{copiedAddress ? 'Copiée' : server.address ?? `${window.location.hostname}:${server.port}`}</button></div></div>
       <div className="detail-actions">
         {server.status === 'running' ? server.permissions.includes('power.stop') && <button className="danger-soft" disabled={!!busy} onClick={() => action('stop')}>{busy === 'stop' ? 'Arrêt…' : '■ Arrêter'}</button> : server.permissions.includes('power.start') && <button className="primary" disabled={!!busy || ['missing', 'installing', 'unavailable'].includes(server.status)} onClick={() => action('start')}>{busy === 'start' ? 'Démarrage…' : '▶ Démarrer'}</button>}
@@ -130,12 +145,13 @@ export function ServerDetail({ server, gateway, nodes, users, onChanged, onDelet
       <div className="console-head"><div><span className="terminal-dot red"/><span className="terminal-dot yellow"/><span className="terminal-dot green"/></div><strong>Console du serveur</strong><div className="console-tools"><button type="button" onClick={() => setLines([])} disabled={!lines.length}>Effacer</button><span className={`live ${consoleLive ? '' : 'offline'}`}><i /> {consoleLive ? 'LIVE' : 'HORS LIGNE'}</span></div></div>
       {knownRustUploadWarning && <div className={`console-runtime-note ${rustStartupComplete ? 'ready' : ''}`}><strong>{rustStartupComplete ? 'Rust est prêt' : 'Avertissement Rust connu'}</strong><span>{rustStartupComplete ? 'Le démarrage est terminé : les messages « AsyncResourceUpload failed » précédents étaient sans conséquence.' : '« AsyncResourceUpload failed » est un message Unity non bloquant dans les builds serveur. Attendez « Server startup complete » pour confirmer que Rust est prêt.'}</span></div>}
       <div className="console-output">{displayedLines.length ? displayedLines.map((entry, index) => <div className={logLineClass(entry.line)} key={`${index}-${entry.line}`}><span>{String(index + 1).padStart(3, '0')}</span>{entry.line}{entry.count > 1 && <em className="log-repeat">×{entry.count}</em>}</div>) : <p className="console-empty">{consoleLive ? 'Connexion à la console…' : 'Démarrez le serveur pour afficher les logs en direct.'}</p>}<div ref={endRef} /></div>
-      <form className="command" onSubmit={command}><span>›</span><input name="command" placeholder={canCommand ? (server.platform === 'steamcmd' ? 'Entrez une commande console' : 'Entrez une commande sans /') : 'Console en lecture seule'} disabled={!canCommand || server.status !== 'running'} autoComplete="off"/><button disabled={!canCommand || server.status !== 'running'}>Envoyer</button></form>
+      <form className="command" onSubmit={command}><span>›</span><input name="command" placeholder={canCommand ? (server.platform !== 'minecraft' ? 'Entrez une commande console' : 'Entrez une commande sans /') : 'Console en lecture seule'} disabled={!canCommand || server.status !== 'running'} autoComplete="off"/><button disabled={!canCommand || server.status !== 'running'}>Envoyer</button></form>
     </section>}
     {tab === 'monitoring' && <MonitoringPanel server={server} />}
+    {tab === 'settings' && canSettings && server.platform === 'minecraft' && <OptimizationPanel server={server} onApplied={() => setOptimizationRevision((value) => value + 1)} />}
     {tab === 'files' && <FilesPanel server={server} />}
     {tab === 'content' && canContent && supportsContent && <ContentPanel server={server} />}
-    {tab === 'settings' && canSettings && <div className="settings-stack"><ServerManagementPanel server={server} gateway={gateway} onChanged={onChanged} />{server.platform === 'steamcmd' && <SteamRuntimePanel server={server} />}<PoliciesPanel server={server} onChanged={onChanged} />{server.platform === 'minecraft' && <LifecyclePanel server={server} nodes={nodes} onChanged={onChanged} />}<ResourcesPanel server={server} onChanged={onChanged} />{server.platform === 'minecraft' && <PortsPanel server={server} onChanged={onChanged} />}{server.platform === 'minecraft' && <PropertiesPanel server={server} />}</div>}
+    {tab === 'settings' && canSettings && <div className="settings-stack"><ServerManagementPanel server={server} gateway={gateway} onChanged={onChanged} />{server.platform === 'steamcmd' && <SteamRuntimePanel server={server} />}{server.platform === 'sixm' && <section className="content-panel"><h2>SixM · TCP {server.port}</h2><p className="hint">Au premier démarrage, relevez l’empreinte TLS publique dans la console ou dans sixm-data/JOIN.txt. Dans le lanceur, utilisez Direct connect avec l’adresse, le port et cette empreinte.</p></section>}<PoliciesPanel server={server} onChanged={onChanged} />{server.platform === 'minecraft' && <LifecyclePanel server={server} nodes={nodes} onChanged={onChanged} />}<ResourcesPanel server={server} onChanged={onChanged} />{server.platform === 'minecraft' && <PortsPanel server={server} onChanged={onChanged} />}{server.platform === 'minecraft' && <PropertiesPanel key={`${server.id}-${optimizationRevision}`} server={server} />}</div>}
     {tab === 'backups' && <BackupsPanel server={server} />}
     {tab === 'schedules' && <SchedulesPanel server={server} />}
     {tab === 'sftp' && canSftp && <SftpPanel server={server} />}
@@ -300,7 +316,7 @@ function ResourcesPanel({ server, onChanged }: { server: Server; onChanged: () =
   }
   const javaMaximumMb = Math.max(768, Math.floor(memoryMb * 0.8));
   const javaInitialMb = Math.min(javaMaximumMb, Math.max(512, Math.min(2048, Math.floor(javaMaximumMb * 0.25))));
-  return <section className="content-panel resource-panel"><div className="content-toolbar"><div><h2>Ressources du conteneur</h2><small>{server.platform === 'steamcmd' ? 'Limites Docker appliquées au processus du jeu' : 'Limites Docker et mémoire Java de cette instance'}</small></div><span className={`badge ${server.status}`}>{server.status === 'stopped' ? 'Modifiable' : 'Serveur à arrêter'}</span></div>{error && <div className="alert">{error}</div>}{message && <div className="success-banner">{message}</div>}<form className="resource-form" onSubmit={save}><label><span>Mémoire totale</span><small>{server.platform === 'steamcmd' ? 'Mémoire maximale disponible pour le processus du jeu.' : 'Java démarre avec une petite quantité et grandit uniquement si le serveur en a besoin.'}</small><input type="number" min="1024" max="65536" step="512" value={memoryMb} onChange={(event) => setMemoryMb(Number(event.target.value))}/><em>{server.platform === 'steamcmd' ? `${formatMemory(memoryMb)} disponibles` : `Heap Java : ${formatMemory(javaInitialMb)} initial · ${formatMemory(javaMaximumMb)} maximum`}</em></label><label><span>CPU</span><small>100 % correspond à un cœur logique.</small><input type="number" min="10" max="1600" step="10" value={cpuPercent} onChange={(event) => setCpuPercent(Number(event.target.value))}/><em>{cpuPercent}% · {(cpuPercent / 100).toFixed(1)} cœur(s)</em></label><label><span>Quota disque</span><small>Le quota ne peut pas être inférieur aux fichiers déjà présents.</small><input type="number" min="1024" max="1048576" step="1024" value={diskMb} onChange={(event) => setDiskMb(Number(event.target.value))}/><em>{formatMemory(diskMb)}</em></label><div className="resource-save"><strong>{server.status === 'stopped' ? 'Prêt à appliquer' : 'Arrêtez le serveur pour modifier les limites.'}</strong><button className="primary" disabled={busy || server.status !== 'stopped'}>{busy ? 'Application…' : 'Appliquer les ressources'}</button></div></form></section>;
+  return <section className="content-panel resource-panel"><div className="content-toolbar"><div><h2>Ressources du conteneur</h2><small>{server.platform !== 'minecraft' ? 'Limites Docker appliquées au processus du jeu' : 'Limites Docker et mémoire Java de cette instance'}</small></div><span className={`badge ${server.status}`}>{server.status === 'stopped' ? 'Modifiable' : 'Serveur à arrêter'}</span></div>{error && <div className="alert">{error}</div>}{message && <div className="success-banner">{message}</div>}<form className="resource-form" onSubmit={save}><label><span>Mémoire totale</span><small>{server.platform === 'steamcmd' ? 'Mémoire maximale disponible pour le processus du jeu.' : 'Java démarre avec une petite quantité et grandit uniquement si le serveur en a besoin.'}</small><input type="number" min="1024" max="65536" step="512" value={memoryMb} onChange={(event) => setMemoryMb(Number(event.target.value))}/><em>{server.platform === 'steamcmd' ? `${formatMemory(memoryMb)} disponibles` : `Heap Java : ${formatMemory(javaInitialMb)} initial · ${formatMemory(javaMaximumMb)} maximum`}</em></label><label><span>CPU</span><small>100 % correspond à un cœur logique.</small><input type="number" min="10" max="1600" step="10" value={cpuPercent} onChange={(event) => setCpuPercent(Number(event.target.value))}/><em>{cpuPercent}% · {(cpuPercent / 100).toFixed(1)} cœur(s)</em></label><label><span>Quota disque</span><small>Le quota ne peut pas être inférieur aux fichiers déjà présents.</small><input type="number" min="1024" max="1048576" step="1024" value={diskMb} onChange={(event) => setDiskMb(Number(event.target.value))}/><em>{formatMemory(diskMb)}</em></label><div className="resource-save"><strong>{server.status === 'stopped' ? 'Prêt à appliquer' : 'Arrêtez le serveur pour modifier les limites.'}</strong><button className="primary" disabled={busy || server.status !== 'stopped'}>{busy ? 'Application…' : 'Appliquer les ressources'}</button></div></form></section>;
 }
 
 function PropertiesPanel({ server }: { server: Server }) {

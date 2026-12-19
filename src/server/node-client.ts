@@ -1,7 +1,9 @@
 import { Readable } from 'node:stream';
+import type { OptimizationSettings } from './minecraft-optimization.js';
 import type { MinecraftServer, NodeRecord, ServerPlatform, ServerPort, ServerSoftware, SftpAccount, SteamServerConfig } from './types.js';
 
 export interface NodeHealth {
+  sixm?: { ready: boolean; message?: string };
   ok: boolean;
   docker: boolean;
   hostname: string;
@@ -68,9 +70,12 @@ export class NodeClient {
     port: number;
     ports: ServerPort[];
     steam?: SteamServerConfig;
-  }, serverPack?: RemoteServerPack) {
-    return this.request<{ dockerId: string }>('/v1/servers', { method: 'POST', body: JSON.stringify({ ...input, serverPack }) }, 30 * 60_000);
+  }, serverPack?: RemoteServerPack, optimization?: OptimizationSettings) {
+    return this.request<{ dockerId: string }>('/v1/servers', { method: 'POST', body: JSON.stringify({ ...input, serverPack, optimization }) }, 30 * 60_000);
   }
+
+  optimization(server: MinecraftServer) { return this.request<{ profile: string; viewDistance?: string; simulationDistance?: string }>(`/v1/servers/${server.id}/optimization`); }
+  configureOptimization(server: MinecraftServer, settings: OptimizationSettings) { return this.request<{ ok: true }>(`/v1/servers/${server.id}/optimization`, { method: 'PUT', body: JSON.stringify(settings) }, 90_000); }
 
   status(server: MinecraftServer) {
     return this.state(server).then((result) => result.status);
@@ -134,7 +139,7 @@ export class NodeClient {
   deleteServerSftpAccounts(server: MinecraftServer) { return this.request<{ ok: true }>(`/v1/servers/${server.id}/sftp/accounts`, { method: 'DELETE' }); }
 
   action(server: MinecraftServer, action: 'start' | 'stop' | 'restart' | 'kill') {
-    return this.request<{ ok: true }>(`/v1/servers/${server.id}/${action}`, { method: 'POST' });
+    return this.request<{ ok: true }>(`/v1/servers/${server.id}/${action}`, { method: 'POST' }, 90_000);
   }
 
   repair(server: MinecraftServer) {
@@ -159,7 +164,7 @@ export class NodeClient {
   private async request<T>(route: string, init: RequestInit = {}, timeoutMs = 15_000): Promise<T> {
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${this.node.token}`);
-    if (init.body) headers.set('Content-Type', 'application/json');
+    if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     const response = await fetch(this.url(route), {
       ...init,
       headers,

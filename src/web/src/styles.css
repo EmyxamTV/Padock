@@ -97,7 +97,7 @@ main td{font-size:13px;line-height:1.5}
 .console-runtime-note{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:12px 16px;border-bottom:1px solid #4a3a22;background:#211a10;color:#d8b66c;font-size:13px}.console-runtime-note span{color:#b7a077;line-height:1.5}.console-runtime-note.ready{border-color:#28503d;background:#112219;color:#72d6a2}.console-runtime-note.ready span{color:#8ab39a}.console-output>div.known-runtime-warning{background:#1c1911;color:#d6b363}.log-repeat{display:inline-flex;align-items:center;margin-left:10px;padding:1px 6px;border-radius:99px;background:#302b1d;color:#daba72;font-size:11px;font-style:normal;font-weight:700}
 .list-more{width:100%;margin-top:6px}.audit-more{display:block;margin:14px auto 0}
 
-.platform-picker{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:20px}
+.platform-picker{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:10px;margin-bottom:20px}
 .platform-picker>button{display:grid;grid-template-columns:38px 1fr;grid-template-rows:auto auto;align-items:center;column-gap:11px;padding:14px;border:1px solid #2b2e39;border-radius:10px;background:#11131a;color:#8b8e9c;text-align:left;cursor:pointer}
 .platform-picker>button>span{grid-row:1/3;display:grid;place-items:center;width:38px;height:38px;border-radius:9px;background:#24212f;color:#a496f4;font-size:17px}
 .platform-picker>button strong{color:#d6d8e0;font-size:12px}.platform-picker>button small{margin-top:3px;color:#6f7281}
@@ -114,3 +114,8 @@ main td{font-size:13px;line-height:1.5}
 .steam-runtime-panel{min-height:0}.steam-port-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px}.steam-port-list>div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;border:1px solid #292c36;border-radius:8px;background:#15171f}.steam-port-list strong,.steam-port-list small{display:block}.steam-port-list strong{font-size:11px}.steam-port-list small{margin-top:4px;color:#717584}.steam-port-list code{white-space:nowrap;color:#aa9df5}
 @media(max-width:850px){.steam-game-grid{grid-template-columns:1fr}.steam-runtime-summary{grid-template-columns:1fr}}
 @media(max-width:520px){.platform-picker{grid-template-columns:1fr}}
+.create-server-modal label>small,.create-server-modal .hint,.create-server-modal .resource-recommendation span,.create-server-modal .steam-runtime-summary span{font-size:12px;line-height:1.5;color:#a7a9b6}
+.create-server-modal .modpack-warning{margin-bottom:10px;font-size:13px;line-height:1.5}
+.create-server-modal .resource-recommendation.warning span{color:#c6b183}
+.create-server-modal .resource-recommendation button{font-size:12px;flex-shrink:0}
+.optimization-panel p,.optimization-panel small,.optimization-panel .properties-actions span{font-size:13px;line-height:1.6;color:#a7a9b6}.optimization-panel label{display:block;max-width:420px}.optimization-panel select{margin-top:8px}.optimization-panel details{margin-top:20px;padding-top:16px;border-top:1px solid #30323e}.optimization-panel summary{cursor:pointer;font-size:14px;color:#d5d2e5}.optimization-panel a{font-size:13px;color:#b5a9ff}

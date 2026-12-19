@@ -9,6 +9,8 @@ import rateLimit from '@fastify/rate-limit';
 import { Server as SocketServer } from 'socket.io';
 import { z } from 'zod';
 import { Store } from './store.js';
+import { WorkloadGate } from './workload-gate.js';
+import { minecraftOptimization, type OptimizationProfile } from './minecraft-optimization.js';
 import { MinecraftGateway } from './gateway.js';
 import { createApiSecret, createRecoveryCodes, createTotpSecret, hashPassword, hashSecret, verifyPassword, verifyTotp } from './auth.js';
 import { NodeClient } from './node-client.js';
@@ -32,7 +34,7 @@ const app = Fastify({ logger: true, bodyLimit: 128 * 1024 * 1024 });
 const store = new Store(dataDir);
 const gateway = new MinecraftGateway();
 const runningSchedules = new Set<string>();
-const runningJobs = new Set<string>();
+const workloads = new WorkloadGate(4);
 const crashRestarting = new Set<string>();
 const lastRestartCounts = new Map<string, number>();
 let collectingMetrics = false;
@@ -55,18 +57,15 @@ const auth = async (request: FastifyRequest, reply: FastifyReply) => {
   if (bearer?.startsWith('padock_')) {
     const secretHash = hashSecret(bearer);
     const key = store.snapshot.apiKeys.find((item) => item.secretHash === secretHash && !item.revokedAt && (!item.expiresAt || new Date(item.expiresAt).getTime() > Date.now()));
-    if (!key) return reply.code(401).send({ error: 'Clé API invalide ou expirée.' });
+    if (!key || !store.snapshot.users.some((user) => user.id === key.userId)) return reply.code(401).send({ error: 'Clé API invalide ou expirée.' });
     (request as FastifyRequest & { user: { sub: string; apiKeyId: string } }).user = { sub: key.userId, apiKeyId: key.id };
     if (!key.lastUsedAt || Date.now() - new Date(key.lastUsedAt).getTime() > 5 * 60_000) void store.update((draft) => { const item = draft.apiKeys.find((entry) => entry.id === key.id); if (item) item.lastUsedAt = new Date().toISOString(); });
     return;
   }
   try {
-    const payload = await request.jwtVerify<{ sub: string; sid?: string }>();
-    if (payload.sid) {
-      const session = store.snapshot.sessions.find((item) => item.id === payload.sid && item.userId === payload.sub);
-      if (!session || session.revokedAt || new Date(session.expiresAt).getTime() <= Date.now()) throw new Error('session expired');
-      if (Date.now() - new Date(session.lastSeenAt).getTime() > 5 * 60_000) void store.update((draft) => { const item = draft.sessions.find((entry) => entry.id === session.id); if (item) item.lastSeenAt = new Date().toISOString(); });
-    }
+    const payload = await request.jwtVerify<{ sub: string; sid?: string; purpose?: string }>();
+    const session = authenticatedSession(payload);
+    if (Date.now() - new Date(session.lastSeenAt).getTime() > 5 * 60_000) void store.update((draft) => { const item = draft.sessions.find((entry) => entry.id === session.id); if (item) item.lastSeenAt = new Date().toISOString(); });
   } catch { return reply.code(401).send({ error: 'Authentification requise.' }); }
 };
 
@@ -112,9 +111,10 @@ const sftpAccountUpdateSchema = z.object({
   enabled: z.boolean().optional(),
 }).refine((value) => Object.keys(value).length > 0, 'Aucune modification reçue.');
 const serverSchema = z.object({
+  optimizationProfile: z.enum(['manual', 'balanced', 'low-load']).default('manual'),
   name: z.string().trim().min(2).max(40).regex(/^[\p{L}\p{N} _.-]+$/u),
-  platform: z.enum(['minecraft', 'steamcmd']).default('minecraft'),
-  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD']).default('PAPER'),
+  platform: z.enum(['minecraft', 'steamcmd', 'sixm']).default('minecraft'),
+  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD', 'SIXM']).default('PAPER'),
   version: z.string().trim().min(1).max(30).default('LATEST'),
   memoryMb: z.number().int().min(1024).max(65536),
   cpuPercent: z.number().int().min(10).max(1600).default(100),
@@ -128,7 +128,8 @@ const serverSchema = z.object({
   steamGameId: z.string().regex(/^[a-z0-9-]{2,50}$/).optional(),
 })
   .refine((value) => value.platform !== 'steamcmd' || value.software === 'STEAMCMD' && Boolean(value.steamGameId), { message: 'Choisissez un jeu SteamCMD.', path: ['steamGameId'] })
-  .refine((value) => value.platform !== 'minecraft' || value.software !== 'STEAMCMD' && !value.steamGameId, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'minecraft' || !['STEAMCMD', 'SIXM'].includes(value.software) && !value.steamGameId, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'sixm' || value.software === 'SIXM' && !value.steamGameId && value.optimizationProfile === 'manual', { message: 'Configuration SixM invalide.', path: ['software'] })
   .refine((value) => value.platform === 'minecraft' || !value.subdomain && !value.modpack, { message: 'Les domaines Gate et les modpacks sont réservés aux serveurs Minecraft.', path: ['platform'] })
   .refine((value) => value.software !== 'CUSTOM' || value.platform === 'minecraft', { message: 'Le logiciel « Jar personnalisé » nécessite la plateforme Minecraft.', path: ['software'] })
   .refine((value) => value.software !== 'CUSTOM' || !value.modpack, { message: 'Les modpacks CurseForge sont incompatibles avec un jar personnalisé.', path: ['modpack'] });
@@ -625,6 +626,7 @@ app.post('/api/templates', { preHandler: [auth, requirePanelPermission('servers.
 
 app.post('/api/servers/:id/template', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Les modèles SteamCMD seront disponibles dans une prochaine version.' });
   const parsed = z.object({ name: z.string().trim().min(2).max(50), description: z.string().trim().max(200).default('') }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Nom de modèle invalide.' });
@@ -647,6 +649,7 @@ app.get('/api/steam/games', { preHandler: [auth, requirePanelPermission('servers
   ports: game.ports.map(({ name, internalPort, allocationOffset, protocol }) => ({ name, internalPort, allocationOffset, protocol })),
   requiredAllocations: steamAllocationOffsets(game).length,
   recommendedMemoryMb: game.recommendedMemoryMb,
+  recommendedCpuPercent: game.recommendedCpuPercent,
   recommendedDiskMb: game.recommendedDiskMb,
 })));
 
@@ -690,6 +693,11 @@ app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.cr
   if (parsed.data.port && !store.snapshot.allocations.some((item) => item.nodeId === node.id && item.port === parsed.data.port)) {
     return reply.code(409).send({ error: `Le port ${parsed.data.port} ne fait pas partie des allocations configurées sur ce nœud.` });
   }
+  const sixm = parsed.data.platform === 'sixm';
+  if (sixm) {
+    const health = await new NodeClient(node).health();
+    if (!health.docker || !health.sixm?.ready) return reply.code(409).send({ error: health.sixm?.message ?? 'SixM ou Docker indisponible sur ce nœud. Vérifiez la configuration de l’agent.' });
+  }
   const id = randomUUID().slice(0, 8);
   const jobId = randomUUID().slice(0, 8);
   const domain = parsed.data.platform === 'minecraft' && parsed.data.subdomain ? gateway.domainFor(parsed.data.subdomain) : undefined;
@@ -700,9 +708,20 @@ app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.cr
   let created!: { server: MinecraftServer; job: PanelJob };
   try {
     created = await store.transaction((draft) => {
+      // Revalidate inside the serialized transaction: simultaneous creations
+      // must count reservations committed by the preceding request.
+      const currentNode = draft.nodes.find((item) => item.id === node.id);
+      const currentOwner = draft.users.find((item) => item.id === owner.id);
+      if (!currentNode || !currentOwner) throw httpError(409, 'Le nœud ou le propriétaire n’est plus disponible.');
+      if (currentNode.maintenance) throw httpError(409, 'Le nœud est en maintenance.');
+      const capacityError = checkNodeCapacity(node.id, parsed.data.memoryMb, parsed.data.diskMb, draft);
+      const quotaError = checkUserQuota(currentOwner, parsed.data.memoryMb, parsed.data.diskMb, draft);
+      if (capacityError || quotaError) throw httpError(409, capacityError || quotaError!);
       const selectedAllocations = steamGame
         ? pickSteamAllocations(draft.allocations, node.id, steamGame, parsed.data.allocationId, parsed.data.port)
-        : [pickFreeAllocation(draft.allocations, node.id, parsed.data.allocationId, parsed.data.port)].filter(Boolean) as Allocation[];
+        : [sixm && !parsed.data.allocationId && !parsed.data.port
+          ? pickFreeAllocation(draft.allocations, node.id, undefined, 30122) ?? pickFreeAllocation(draft.allocations, node.id)
+          : pickFreeAllocation(draft.allocations, node.id, parsed.data.allocationId, parsed.data.port)].filter(Boolean) as Allocation[];
       const allocation = selectedAllocations[0];
       if (!allocation) {
         const required = steamGame ? ` Une plage contiguë de ${steamAllocationOffsets(steamGame).length} ports est requise pour ${steamGame.name}.` : '';
@@ -714,21 +733,21 @@ app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.cr
           const portAllocation = selectedAllocations.find((item) => item.port === allocation.port + definition.allocationOffset)!;
           return { name: definition.name, internalPort: definition.internalPort, hostPort: portAllocation.port, protocol: definition.protocol, allocationId: portAllocation.id };
         })
-        : [{ name: 'Minecraft', internalPort: 25565, hostPort: allocation.port, protocol: 'tcp', allocationId: allocation.id }];
+        : [{ name: sixm ? 'SixM' : 'Minecraft', internalPort: sixm ? allocation.port : 25565, hostPort: allocation.port, protocol: 'tcp', allocationId: allocation.id }];
       const server: MinecraftServer = {
-        id, name: parsed.data.name, platform: parsed.data.platform, software: steamGame ? 'STEAMCMD' : parsed.data.software, version: steamGame ? 'latest' : parsed.data.version,
+        id, name: parsed.data.name, platform: parsed.data.platform, software: steamGame ? 'STEAMCMD' : parsed.data.software, version: sixm ? 'sixm.win' : steamGame ? 'latest' : parsed.data.version,
         memoryMb: parsed.data.memoryMb, cpuPercent: parsed.data.cpuPercent, diskMb: parsed.data.diskMb,
         port: allocation.port, ports, steam: steamGame ? { presetId: steamGame.id, gameName: steamGame.name, appId: steamGame.appId, startupCommand: steamGame.startupCommand } : undefined,
         nodeId: node.id, allocationId: allocation.id, ownerId: owner.id, domain,
         crashPolicy: defaultCrashPolicy(), backupPolicy: defaultBackupPolicy(), createdAt: new Date().toISOString(),
       };
-      const job = makeJob('server.create', actor.id, server.id, node.id, { modpack: parsed.data.modpack });
+      const job = makeJob('server.create', actor.id, server.id, node.id, { modpack: parsed.data.modpack, optimizationProfile: parsed.data.optimizationProfile });
       job.id = jobId; for (const item of selectedAllocations) item.serverId = server.id; draft.servers.push(server); draft.jobs.unshift(job);
       draft.auditLogs.unshift(audit(actor.id, 'server.installing', 'server', server.id, { nodeId: node.id, ownerId: owner.id, jobId, platform: server.platform, steamGame: server.steam?.presetId }));
       return { server, job };
     });
   } catch (error) { return reply.code((error as { statusCode?: number }).statusCode ?? 500).send({ error: (error as Error).message }); }
-  await gateway.sync(store.snapshot);
+  if (created.server.platform === 'minecraft') await gateway.sync(store.snapshot);
   void runJob(created.job.id);
   return reply.code(202).send({ ...created.server, permissions: effectiveServerPermissions(actor, created.server), address: serverAddress(created.server), status: 'installing', job: publicJob(created.job) });
 });
@@ -747,7 +766,7 @@ app.put('/api/servers/:id', { preHandler: auth }, async (request, reply) => {
 
 app.put('/api/servers/:id/domain', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
-  if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'La passerelle de domaines actuelle est réservée au protocole Minecraft.' });
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'La passerelle de domaines actuelle est réservée au protocole Minecraft.' });
   const parsed = z.object({ subdomain: z.union([z.string().trim().toLowerCase().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/), z.literal(''), z.null()]) }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Sous-domaine invalide.' });
   const subdomain = parsed.data.subdomain || undefined;
@@ -811,6 +830,7 @@ app.post('/api/servers/:id/ports', { preHandler: auth }, async (request, reply) 
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
   const parsed = z.object({ internalPort: z.number().int().min(1).max(65535), protocol: z.enum(['tcp', 'udp']), hostPort: z.number().int().min(1024).max(65535).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Port invalide.' });
+  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Les ports des serveurs SteamCMD sont définis par le preset du jeu.' });
   if (parsed.data.internalPort === 25565 && parsed.data.protocol === 'tcp') return reply.code(409).send({ error: 'Le port du jeu est déjà exposé.' });
   const wanted = [...server.ports.filter((port) => !(port.internalPort === 25565 && port.protocol === 'tcp')).map((port) => ({ internalPort: port.internalPort, protocol: port.protocol, hostPort: port.hostPort })), parsed.data];
@@ -891,26 +911,58 @@ app.delete('/api/servers/:id/files', { preHandler: auth }, async (request, reply
   await recordAudit(currentUser(request)?.id, 'file.delete', 'server', server.id, { path: parsed.data.path }); return result;
 });
 
+app.get('/api/servers/:id/optimization', { preHandler: auth }, async (request, reply) => {
+  const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(400).send({ error: 'Réservé à Minecraft.' });
+  const current = await clientFor(server).optimization(server);
+  return { current, balanced: minecraftOptimization(server, 'balanced'), lowLoad: minecraftOptimization(server, 'low-load') };
+});
+
+app.put('/api/servers/:id/optimization', { preHandler: auth }, async (request, reply) => {
+  const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  const parsed = z.object({ profile: z.enum(['manual', 'balanced', 'low-load']) }).safeParse(request.body);
+  if (!parsed.success || server.platform !== 'minecraft') return reply.code(400).send({ error: 'Profil Minecraft invalide.' });
+  if (store.snapshot.jobs.some((job) => job.serverId === server.id && ['queued', 'running'].includes(job.status))) return reply.code(409).send({ error: 'Attendez la fin des opérations du serveur.' });
+  if (await statusFor(server) !== 'stopped') return reply.code(409).send({ error: 'Arrêtez le serveur pour appliquer ce profil.' });
+  const settings = minecraftOptimization(server, parsed.data.profile);
+  if (settings.profile !== parsed.data.profile) return reply.code(400).send({ error: 'Le jar personnalisé nécessite des réglages manuels.' });
+  await clientFor(server).configureOptimization(server, settings);
+  await recordAudit(currentUser(request)?.id, 'server.optimization_update', 'server', server.id, { ...settings });
+  return { ok: true, settings, startRequired: true };
+});
+
 app.get('/api/servers/:id/properties', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
+  let content = '';
   try {
-    const result = await clientFor(server).readFile(server, 'server.properties');
-    return { values: parseServerProperties(result.content) };
+    content = (await clientFor(server).readFile(server, 'server.properties')).content;
   } catch (error) {
-    if ((error as Error).message.includes('ENOENT')) return { values: {} };
-    throw error;
+    if (!(error as Error).message.includes('ENOENT')) throw error;
   }
+  const optimization = await clientFor(server).optimization(server);
+  const values = parseServerProperties(content);
+  if (optimization.viewDistance !== undefined) values['view-distance'] = optimization.viewDistance;
+  if (optimization.simulationDistance !== undefined) values['simulation-distance'] = optimization.simulationDistance;
+  return { values };
 });
 
 app.put('/api/servers/:id/properties', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
   const parsed = z.object({ values: z.record(z.string(), z.string().max(500)) }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Propriétés invalides.' });
   const invalidKey = Object.keys(parsed.data.values).find((key) => !editableProperties.has(key));
   const invalidValue = Object.values(parsed.data.values).find((value) => /[\r\n\0]/.test(value));
   if (invalidKey || invalidValue !== undefined) return reply.code(400).send({ error: 'Une propriété ne peut pas être modifiée.' });
+  const optimization = await clientFor(server).optimization(server);
+  const managed = { 'view-distance': optimization.viewDistance, 'simulation-distance': optimization.simulationDistance };
+  if (Object.entries(managed).some(([key, value]) => value !== undefined && parsed.data.values[key] !== undefined && parsed.data.values[key] !== value)) {
+    return reply.code(409).send({ error: 'Ces distances sont pilotées par le profil d’optimisation. Passez en mode manuel avant de les modifier ici.' });
+  }
   let content = '';
-  try { content = (await clientFor(server).readFile(server, 'server.properties')).content; } catch { /* Premier démarrage. */ }
+  try { content = (await clientFor(server).readFile(server, 'server.properties')).content; }
+  catch (error) { if (!(error as Error).message.includes('ENOENT')) throw error; }
   content = updateServerProperties(content, parsed.data.values);
   await clientFor(server).writeFile(server, 'server.properties', content);
   await recordAudit(currentUser(request)?.id, 'server.properties_update', 'server', server.id, { keys: Object.keys(parsed.data.values) });
@@ -1013,6 +1065,7 @@ app.delete('/api/servers/:id/sftp/accounts/:accountId', { preHandler: auth }, as
 
 app.get('/api/servers/:id/content/search', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'content.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
   const parsed = z.object({ kind: z.enum(['plugin', 'mod', 'modpack']), query: z.string().trim().max(80).default('') }).safeParse(request.query);
   if (!parsed.success) return reply.code(400).send({ error: 'Recherche invalide.' });
   const minecraftVersion = await runtimeVersion(server);
@@ -1022,6 +1075,7 @@ app.get('/api/servers/:id/content/search', { preHandler: auth }, async (request,
 
 app.get('/api/servers/:id/content/installed', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'content.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
   const kind = z.enum(['plugin', 'mod']).safeParse((request.query as { kind?: string }).kind);
   if (!kind.success) return reply.code(400).send({ error: 'Type de contenu invalide.' });
   return clientFor(server).installedContent(server, kind.data);
@@ -1029,6 +1083,7 @@ app.get('/api/servers/:id/content/installed', { preHandler: auth }, async (reque
 
 app.post('/api/servers/:id/content/install', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'content.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
   const parsed = z.object({ kind: z.enum(['plugin', 'mod', 'modpack']), projectId: z.number().int().positive(), slug: z.string().max(100).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Projet CurseForge invalide.' });
   if (parsed.data.kind === 'modpack' && (await statusFor(server)) !== 'stopped') return reply.code(409).send({ error: 'Arrêtez le serveur avant d’installer un modpack.' });
@@ -1048,6 +1103,7 @@ app.post('/api/servers/:id/content/install', { preHandler: auth }, async (reques
 
 app.delete('/api/servers/:id/content/installed', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'content.manage'); if (!server) return;
+  if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
   const parsed = z.object({ kind: z.enum(['plugin', 'mod']), filename: z.string().regex(/^[\w .+()\[\]-]{1,180}\.jar$/i) }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Extension invalide.' });
   const relative = `${parsed.data.kind === 'plugin' ? 'plugins' : 'mods'}/${parsed.data.filename}`;
@@ -1100,6 +1156,7 @@ app.put('/api/servers/:id/policies', { preHandler: auth }, async (request, reply
 
 app.post('/api/servers/:id/clone', { preHandler: auth }, async (request, reply) => {
   const source = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!source) return;
+  if (source.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
   if (source.platform === 'steamcmd') return reply.code(409).send({ error: 'Le clonage SteamCMD avec plusieurs ports sera ajouté dans une prochaine version.' });
   const parsed = z.object({ name: z.string().trim().min(2).max(40), nodeId: z.string().min(1), allocationId: z.string().optional(), port: z.number().int().min(1024).max(65535).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message });
@@ -1123,6 +1180,7 @@ app.post('/api/servers/:id/clone', { preHandler: auth }, async (request, reply) 
 
 app.post('/api/servers/:id/transfer', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Le transfert SteamCMD avec plusieurs ports sera ajouté dans une prochaine version.' });
   const parsed = z.object({ nodeId: z.string().min(1), allocationId: z.string().optional(), port: z.number().int().min(1024).max(65535).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Destination invalide.' });
@@ -1140,6 +1198,7 @@ app.post('/api/servers/:id/transfer', { preHandler: auth }, async (request, repl
 
 app.post('/api/servers/:id/upgrade', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
+  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Les mises à jour SteamCMD sont appliquées automatiquement au démarrage.' });
   if (server.software === 'CUSTOM') return reply.code(409).send({ error: 'Un serveur à jar personnalisé ne peut pas être mis à niveau automatiquement.' });
   const parsed = z.object({ software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE']), version: z.string().trim().min(1).max(30) }).safeParse(request.body);
@@ -1288,16 +1347,16 @@ app.get('/api/jobs', { preHandler: auth }, async (request) => {
 app.post('/api/jobs/:id/retry', { preHandler: auth }, async (request, reply) => {
   const id = (request.params as { id: string }).id; const user = currentUser(request)!; const job = store.snapshot.jobs.find((item) => item.id === id);
   if (!job) return reply.code(404).send({ error: 'Opération introuvable.' });
-  if (!canViewJob(user, job)) return reply.code(403).send({ error: 'Accès refusé.' });
+  if (!canManageJob(user, job)) return reply.code(403).send({ error: 'Permission insuffisante pour cette opération.' });
   if (job.status !== 'failed') return reply.code(409).send({ error: 'Seule une opération échouée peut être relancée.' });
-  await store.update((draft) => { const item = draft.jobs.find((entry) => entry.id === id)!; item.status = 'queued'; item.error = undefined; item.progress = 0; item.step = 'Nouvelle tentative demandée'; item.attempts = 0; item.finishedAt = undefined; item.updatedAt = new Date().toISOString(); });
+  await store.update((draft) => { const item = draft.jobs.find((entry) => entry.id === id)!; item.userId = user.id; item.status = 'queued'; item.error = undefined; item.progress = 0; item.step = 'Nouvelle tentative demandée'; item.attempts = 0; item.finishedAt = undefined; item.updatedAt = new Date().toISOString(); });
   void runJob(id); return publicJob(store.snapshot.jobs.find((item) => item.id === id)!);
 });
 
 app.delete('/api/jobs/:id', { preHandler: auth }, async (request, reply) => {
   const id = (request.params as { id: string }).id; const user = currentUser(request)!; const job = store.snapshot.jobs.find((item) => item.id === id);
   if (!job) return reply.code(404).send({ error: 'Opération introuvable.' });
-  if (!canViewJob(user, job)) return reply.code(403).send({ error: 'Accès refusé.' });
+  if (!canManageJob(user, job)) return reply.code(403).send({ error: 'Permission insuffisante pour cette opération.' });
   if (job.status === 'running') return reply.code(409).send({ error: 'Cette opération est déjà en cours et ne peut plus être annulée sans risque.' });
   if (job.status !== 'queued') return reply.code(409).send({ error: 'Cette opération est déjà terminée.' });
   await store.update((draft) => { const item = draft.jobs.find((entry) => entry.id === id)!; item.status = 'cancelled'; item.step = 'Annulée'; item.finishedAt = item.updatedAt = new Date().toISOString(); for (const allocation of draft.allocations) if (allocation.reservationId === id) allocation.reservationId = undefined; });
@@ -1341,8 +1400,8 @@ io.use(async (socket, next) => {
     const token = rawCookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('padock_session='))?.split('=')[1]
       ?? rawCookie.split(';').map((part) => part.trim()).find((part) => part.startsWith('panelmc_session='))?.split('=')[1];
     if (!token) throw new Error('missing token');
-    const payload = await app.jwt.verify<{ sub: string; sid?: string }>(decodeURIComponent(token));
-    if (payload.sid && !store.snapshot.sessions.some((item) => item.id === payload.sid && item.userId === payload.sub && !item.revokedAt && new Date(item.expiresAt).getTime() > Date.now())) throw new Error('revoked session');
+    const payload = await app.jwt.verify<{ sub: string; sid?: string; purpose?: string }>(decodeURIComponent(token));
+    authenticatedSession(payload);
     socket.data.userId = payload.sub; next();
   } catch { next(new Error('unauthorized')); }
 });
@@ -1380,6 +1439,13 @@ void runQueuedJobs();
 void collectMetrics();
 void monitorCrashes();
 
+function authenticatedSession(payload: { sub: string; sid?: string; purpose?: string }) {
+  if (!payload.sid || payload.purpose !== undefined && payload.purpose !== 'session') throw new Error('invalid session token');
+  if (!store.snapshot.users.some((user) => user.id === payload.sub)) throw new Error('unknown user');
+  const session = store.snapshot.sessions.find((item) => item.id === payload.sid && item.userId === payload.sub);
+  if (!session || session.revokedAt || new Date(session.expiresAt).getTime() <= Date.now()) throw new Error('session expired');
+  return session;
+}
 function currentUser(request: FastifyRequest) { return store.snapshot.users.find((user) => user.id === (request.user as { sub?: string } | undefined)?.sub); }
 function safeUser(user: UserRecord) {
   const customRole = user.roleId ? store.snapshot.roles.find((role) => role.id === user.roleId) : undefined;
@@ -1397,7 +1463,7 @@ function safeSftpAccount(account: SftpAccount) { return { id: account.id, server
 async function setSession(request: FastifyRequest, reply: FastifyReply, user: UserRecord) {
   const now = new Date(); const session = { id: randomUUID(), userId: user.id, ip: request.ip, userAgent: request.headers['user-agent']?.slice(0, 300), createdAt: now.toISOString(), lastSeenAt: now.toISOString(), expiresAt: new Date(now.getTime() + 12 * 3600_000).toISOString() };
   await store.update((draft) => { draft.sessions.unshift(session); draft.sessions = draft.sessions.slice(0, 5000); });
-  reply.setCookie('padock_session', app.jwt.sign({ sub: user.id, sid: session.id }, { expiresIn: '12h' }), sessionCookie());
+  reply.setCookie('padock_session', app.jwt.sign({ sub: user.id, sid: session.id, purpose: 'session' }, { expiresIn: '12h' }), sessionCookie());
 }
 function findServer(id: string) { return store.snapshot.servers.find((server) => server.id === id); }
 function effectivePanelPermissions(user: UserRecord) {
@@ -1490,9 +1556,9 @@ function pickSteamAllocations(allocations: Allocation[], nodeId: string, game: N
   }
   return [];
 }
-function nodeCapacity(nodeId: string) { const node = store.snapshot.nodes.find((item) => item.id === nodeId); const servers = store.snapshot.servers.filter((item) => item.nodeId === nodeId); const memoryMb = servers.reduce((total, item) => total + item.memoryMb, 0); const diskMb = servers.reduce((total, item) => total + item.diskMb, 0); return { memoryMb, diskMb, maxMemoryMb: node?.maxMemoryMb, maxDiskMb: node?.maxDiskMb, serverCount: servers.length }; }
-function checkNodeCapacity(nodeId: string, memoryMb: number, diskMb: number) { const value = nodeCapacity(nodeId); if (value.maxMemoryMb && value.memoryMb + memoryMb > value.maxMemoryMb) return `Capacité RAM du nœud dépassée (${value.memoryMb + memoryMb}/${value.maxMemoryMb} Mo).`; if (value.maxDiskMb && value.diskMb + diskMb > value.maxDiskMb) return `Capacité disque du nœud dépassée (${value.diskMb + diskMb}/${value.maxDiskMb} Mo).`; return undefined; }
-function checkUserQuota(user: UserRecord, memoryMb: number, diskMb: number) { if (user.role === 'admin') return undefined; const servers = store.snapshot.servers.filter((item) => item.ownerId === user.id); if (user.quota.maxServers >= 0 && servers.length + 1 > user.quota.maxServers) return `Quota de ${user.quota.maxServers} serveur(s) atteint.`; if (user.quota.maxMemoryMb >= 0 && servers.reduce((total, item) => total + item.memoryMb, 0) + memoryMb > user.quota.maxMemoryMb) return `Quota RAM utilisateur dépassé (${user.quota.maxMemoryMb} Mo).`; if (user.quota.maxDiskMb >= 0 && servers.reduce((total, item) => total + item.diskMb, 0) + diskMb > user.quota.maxDiskMb) return `Quota disque utilisateur dépassé (${user.quota.maxDiskMb} Mo).`; return undefined; }
+function nodeCapacity(nodeId: string, state = store.snapshot) { const node = state.nodes.find((item) => item.id === nodeId); const servers = state.servers.filter((item) => item.nodeId === nodeId); const memoryMb = servers.reduce((total, item) => total + item.memoryMb, 0); const diskMb = servers.reduce((total, item) => total + item.diskMb, 0); return { memoryMb, diskMb, maxMemoryMb: node?.maxMemoryMb, maxDiskMb: node?.maxDiskMb, serverCount: servers.length }; }
+function checkNodeCapacity(nodeId: string, memoryMb: number, diskMb: number, state = store.snapshot) { const value = nodeCapacity(nodeId, state); if (value.maxMemoryMb && value.memoryMb + memoryMb > value.maxMemoryMb) return `Capacité RAM du nœud dépassée (${value.memoryMb + memoryMb}/${value.maxMemoryMb} Mo).`; if (value.maxDiskMb && value.diskMb + diskMb > value.maxDiskMb) return `Capacité disque du nœud dépassée (${value.diskMb + diskMb}/${value.maxDiskMb} Mo).`; return undefined; }
+function checkUserQuota(user: UserRecord, memoryMb: number, diskMb: number, state = store.snapshot) { if (user.role === 'admin') return undefined; const servers = state.servers.filter((item) => item.ownerId === user.id); if (user.quota.maxServers >= 0 && servers.length + 1 > user.quota.maxServers) return `Quota de ${user.quota.maxServers} serveur(s) atteint.`; if (user.quota.maxMemoryMb >= 0 && servers.reduce((total, item) => total + item.memoryMb, 0) + memoryMb > user.quota.maxMemoryMb) return `Quota RAM utilisateur dépassé (${user.quota.maxMemoryMb} Mo).`; if (user.quota.maxDiskMb >= 0 && servers.reduce((total, item) => total + item.diskMb, 0) + diskMb > user.quota.maxDiskMb) return `Quota disque utilisateur dépassé (${user.quota.maxDiskMb} Mo).`; return undefined; }
 function checkResourceUpdate(server: MinecraftServer, memoryMb: number, diskMb: number) { const node = store.snapshot.nodes.find((item) => item.id === server.nodeId); const nodeOthers = store.snapshot.servers.filter((item) => item.nodeId === server.nodeId && item.id !== server.id); if (node?.maxMemoryMb && nodeOthers.reduce((total, item) => total + item.memoryMb, 0) + memoryMb > node.maxMemoryMb) return `Capacité RAM du nœud dépassée (${node.maxMemoryMb} Mo).`; if (node?.maxDiskMb && nodeOthers.reduce((total, item) => total + item.diskMb, 0) + diskMb > node.maxDiskMb) return `Capacité disque du nœud dépassée (${node.maxDiskMb} Mo).`; const owner = store.snapshot.users.find((item) => item.id === server.ownerId); if (!owner || owner.role === 'admin') return undefined; const others = store.snapshot.servers.filter((item) => item.ownerId === owner.id && item.id !== server.id); if (owner.quota.maxMemoryMb >= 0 && others.reduce((total, item) => total + item.memoryMb, 0) + memoryMb > owner.quota.maxMemoryMb) return `Quota RAM utilisateur dépassé (${owner.quota.maxMemoryMb} Mo).`; if (owner.quota.maxDiskMb >= 0 && others.reduce((total, item) => total + item.diskMb, 0) + diskMb > owner.quota.maxDiskMb) return `Quota disque utilisateur dépassé (${owner.quota.maxDiskMb} Mo).`; return undefined; }
 function unlimitedQuota() { return { maxServers: -1, maxMemoryMb: -1, maxDiskMb: -1, maxBackups: -1 }; }
 function defaultCrashPolicy() { return { enabled: true, maxRestarts: 3, windowMinutes: 10, cooldownMinutes: 30 }; }
@@ -1515,7 +1581,7 @@ function parseServerProperties(content: string) {
     const separator = line.indexOf('=');
     if (separator > 0) values[line.slice(0, separator).trim()] = line.slice(separator + 1);
   }
-  return Object.fromEntries([...editableProperties].map((key) => [key, values[key] ?? '']));
+  return Object.fromEntries([...editableProperties].filter((key) => values[key] !== undefined).map((key) => [key, values[key]!]));
 }
 
 function updateServerProperties(content: string, updates: Record<string, string>) {
@@ -1579,20 +1645,39 @@ function latestJobsFor(servers: MinecraftServer[]) {
   }
   return latest;
 }
-function canViewJob(user: UserRecord, job: PanelJob) { return user.role === 'admin' || job.userId === user.id || Boolean(job.serverId && visibleServers(user).some((server) => server.id === job.serverId)); }
+function canManageJob(user: UserRecord | undefined, job: PanelJob) {
+  const server = job.serverId ? findServer(job.serverId) : undefined;
+  if (!user || !server) return false;
+  if (job.kind === 'server.clone') {
+    const source = findServer(String(job.payload.sourceId ?? ''));
+    return Boolean(source && hasPermission(user, source, 'settings.manage'));
+  }
+  const permissions: Record<JobKind, ServerPermission> = {
+    'server.create': 'settings.manage', 'server.clone': 'settings.manage', 'server.transfer': 'settings.manage',
+    'server.repair': 'settings.manage', 'server.upgrade': 'settings.manage',
+    'backup.create': 'backups.manage', 'backup.restore': 'backups.manage', 'content.modpack': 'content.manage',
+  };
+  if (!permissions[job.kind] || !hasPermission(user, server, permissions[job.kind])) return false;
+  if (job.kind === 'server.create' && !hasPanelPermission(user, 'servers.create')) return false;
+  return true;
+}
 
 async function runQueuedJobs() {
   if (!await store.tryBecomeLeader()) return;
-  for (const job of store.snapshot.jobs.filter((item) => item.status === 'queued').slice(0, 4)) void runJob(job.id);
+  // Oldest first; a busy node must not starve jobs on other nodes.
+  for (const job of store.snapshot.jobs.filter((item) => item.status === 'queued').sort((a, b) => a.createdAt.localeCompare(b.createdAt))) void runJob(job.id);
 }
 
 async function runJob(id: string) {
   if (!await store.tryBecomeLeader()) return;
-  if (runningJobs.has(id)) return;
   const initial = store.snapshot.jobs.find((item) => item.id === id); if (!initial || initial.status !== 'queued') return;
-  runningJobs.add(id);
-  await store.update((draft) => { const job = draft.jobs.find((item) => item.id === id); if (job?.status === 'queued') { job.status = 'running'; job.attempts++; job.progress = Math.max(1, job.progress); job.step = job.attempts > 1 ? `Nouvelle tentative ${job.attempts}/${job.maxAttempts}` : 'Démarrage'; job.startedAt ??= new Date().toISOString(); job.updatedAt = new Date().toISOString(); } });
+  const sourceNode = initial.serverId ? findServer(initial.serverId)?.nodeId : undefined;
+  if (!workloads.acquire(id, [initial.nodeId, sourceNode].filter((node): node is string => Boolean(node)))) return;
   try {
+  await store.update((draft) => { const job = draft.jobs.find((item) => item.id === id); if (job?.status === 'queued') { job.status = 'running'; job.attempts++; job.progress = Math.max(1, job.progress); job.step = job.attempts > 1 ? `Nouvelle tentative ${job.attempts}/${job.maxAttempts}` : 'Démarrage'; job.startedAt ??= new Date().toISOString(); job.updatedAt = new Date().toISOString(); } });
+  if (store.snapshot.jobs.find((item) => item.id === id)?.status !== 'running') return;
+  try {
+    if (initial.userId && !canManageJob(store.snapshot.users.find((user) => user.id === initial.userId), initial)) throw new Error('Les droits nécessaires à cette opération ont été révoqués.');
     const result = await executePanelJob(id);
     await store.update((draft) => { const job = draft.jobs.find((item) => item.id === id); if (job) { job.status = 'completed'; job.progress = 100; job.step = 'Terminé'; job.result = result; job.error = undefined; job.finishedAt = job.updatedAt = new Date().toISOString(); } });
     const job = store.snapshot.jobs.find((item) => item.id === id)!;
@@ -1608,7 +1693,10 @@ async function runJob(id: string) {
     });
     const job = store.snapshot.jobs.find((item) => item.id === id)!; emitJob(job);
     if (!retry) await createNotification({ userId: job.userId, level: 'error', title: `${jobTitle(job.kind)} : échec`, message, link: job.serverId ? `server:${job.serverId}` : undefined });
-  } finally { runningJobs.delete(id); }
+  }
+  } catch (error) {
+    app.log.error({ err: error, jobId: id }, 'Impossible de mettre à jour l’opération');
+  } finally { workloads.release(id); }
 }
 
 async function executePanelJob(id: string): Promise<Record<string, unknown>> {
@@ -1622,10 +1710,13 @@ async function executePanelJob(id: string): Promise<Record<string, unknown>> {
     const pack = modpackInput ? await resolveCurseForgeModpack(server, modpackInput.projectId, modpackInput.slug, server.version.toUpperCase() === 'LATEST' ? undefined : server.version) : undefined;
     if (pack && pack.minecraftVersion !== server.version) await store.update((draft) => { const item = draft.servers.find((entry) => entry.id === server.id); if (item) item.version = pack.minecraftVersion; });
     const current = await new NodeClient(node).state(server).catch(() => ({ status: 'missing' as const }));
-    await updateJob(id, 45, pack ? `Installation du server pack ${pack.filename}` : server.platform === 'steamcmd' ? `Installation SteamCMD de ${server.steam?.gameName ?? 'ce jeu'}` : 'Création du conteneur Minecraft');
-    if (current.status === 'missing') await new NodeClient(node).create(findServer(server.id)!, pack);
+    await updateJob(id, 45, pack ? `Installation du server pack ${pack.filename}` : server.platform === 'steamcmd' ? `Installation SteamCMD de ${server.steam?.gameName ?? 'ce jeu'}` : server.platform === 'sixm' ? 'Préparation du conteneur SixM' : 'Création du conteneur Minecraft');
+    const latest = findServer(server.id)!;
+    const profile = ['balanced', 'low-load'].includes(String(job.payload.optimizationProfile)) ? job.payload.optimizationProfile as OptimizationProfile : 'manual';
+    if (current.status === 'missing') await new NodeClient(node).create(latest, pack, latest.platform === 'minecraft' ? minecraftOptimization(latest, profile) : undefined);
     await new NodeClient(node).updateCrashPolicy(server, server.crashPolicy);
-    await updateJob(id, 90, server.platform === 'minecraft' ? 'Synchronisation de la passerelle' : 'Finalisation du serveur SteamCMD'); await gateway.sync(store.snapshot);
+    await updateJob(id, 90, server.platform === 'minecraft' ? 'Synchronisation de la passerelle' : server.platform === 'sixm' ? 'Finalisation du serveur SixM' : 'Finalisation du serveur SteamCMD');
+    if (server.platform === 'minecraft') await gateway.sync(store.snapshot);
     await recordAudit(job.userId, 'server.create', 'server', server.id, { nodeId: node.id, jobId: job.id, platform: server.platform, steamAppId: server.steam?.appId, serverPack: pack?.filename });
     return { serverId: server.id, platform: server.platform, steamAppId: server.steam?.appId, serverPack: pack?.filename };
   }
@@ -1787,14 +1878,8 @@ async function ensureDefaultNode() {
   if (url && token && !store.snapshot.nodes.length) {
     await store.update((draft) => {
       draft.nodes.push({ id: 'local001', name: 'Nœud principal', location: 'Local', url, token, maintenance: false, createdAt: new Date().toISOString() });
-    });
-  }
-  if (store.snapshot.nodes.length) {
-    await store.update((draft) => {
-      for (const node of draft.nodes) for (let port = 25565; port <= 25664; port++) {
-        if (!draft.allocations.some((item) => item.nodeId === node.id && item.ip === '0.0.0.0' && item.port === port)) {
-          draft.allocations.push({ id: randomUUID().slice(0, 8), nodeId: node.id, ip: '0.0.0.0', port });
-        }
+      for (let port = 25565; port <= 25664; port++) {
+        draft.allocations.push({ id: randomUUID().slice(0, 8), nodeId: 'local001', ip: '0.0.0.0', port });
       }
     });
   }

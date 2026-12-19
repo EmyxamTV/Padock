@@ -1,9 +1,11 @@
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chown, lstat, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import Docker from 'dockerode';
 import { padockEnv } from './config.js';
+import { sixmRuntime } from './sixm.js';
+import { SampleCache } from './sample-cache.js';
 import * as tar from 'tar';
 
 const IMAGE = padockEnv('MINECRAFT_IMAGE') ?? 'itzg/minecraft-server:java25';
@@ -25,9 +27,10 @@ interface DockerServerPort {
 }
 
 interface DockerServerInput {
+  optimization?: { profile: 'manual' | 'balanced' | 'low-load'; viewDistance?: number; simulationDistance?: number };
   id: string;
   name: string;
-  platform: 'minecraft' | 'steamcmd';
+  platform: 'minecraft' | 'steamcmd' | 'sixm';
   software: string;
   version: string;
   memoryMb: number;
@@ -72,7 +75,8 @@ export interface NetworkCounterSample { rxBytes: number; txBytes: number; measur
 export class NodeDocker {
   readonly docker = new Docker({ socketPath: process.env.DOCKER_SOCKET ?? (process.platform === 'win32' ? '//./pipe/docker_engine' : '/var/run/docker.sock') });
   private readonly imageReady = new Map<string, Promise<void>>();
-  private readonly diskUsageCache = new Map<string, { bytes: number; expiresAt: number }>();
+  private readonly diskUsageCache = new SampleCache<number>(60_000);
+  private readonly statsCache = new SampleCache<Omit<ServerMetrics, 'status' | 'diskBytes'>>(2_000);
   private readonly networkCounters = new Map<string, NetworkCounterSample>();
 
   constructor(private dataDir: string) {}
@@ -84,12 +88,14 @@ export class NodeDocker {
   async create(input: DockerServerInput, serverPack?: { relativePath: string; projectId: number; fileId: number; filename: string }) {
     const serverDir = path.join(this.dataDir, input.id);
     await mkdir(serverDir, { recursive: true });
+    if (input.platform === 'sixm') return this.createSixmServer(input, serverDir);
     if (input.platform === 'steamcmd') return await this.createSteamServer(input, serverDir);
     const genericPack = serverPack ? containerPackPath(serverPack.relativePath) : undefined;
     await this.ensureImage(IMAGE);
     const env = [
       'EULA=TRUE', `TYPE=${input.software}`, `VERSION=${input.version}`, ...javaMemoryEnvironment(input.memoryMb),
       'ENABLE_RCON=true', 'ONLINE_MODE=true', 'USE_AIKAR_FLAGS=true',
+      ...optimizationEnvironment(input.optimization),
     ];
     if (input.software === 'CUSTOM') env.push('CUSTOM_SERVER=/data/server.jar');
     if (genericPack) env.push(`GENERIC_PACK=${genericPack}`, 'USE_MODPACK_START_SCRIPT=true');
@@ -101,6 +107,7 @@ export class NodeDocker {
       labels['padock.modpack-file-id'] = String(serverPack.fileId);
       labels['padock.modpack-filename'] = serverPack.filename;
     }
+    if (input.optimization) labels['padock.optimization-profile'] = input.optimization.profile;
     const ports = input.ports.length ? input.ports : [{ name: 'Minecraft', internalPort: MINECRAFT_INTERNAL_PORT, hostPort: input.port, protocol: 'tcp' as const, allocationId: '' }];
     const exposedPorts: Record<string, object> = {};
     const portBindings: Record<string, Array<{ HostIp?: string; HostPort?: string }>> = {};
@@ -116,12 +123,42 @@ export class NodeDocker {
       Labels: labels,
       ExposedPorts: exposedPorts,
       HostConfig: {
+        LogConfig: boundedLogs(),
         Binds: [`${serverDir}:/data`],
         PortBindings: portBindings,
         RestartPolicy: { Name: 'unless-stopped' },
         Memory: input.memoryMb * 1024 * 1024,
         MemorySwap: input.memoryMb * 1024 * 1024,
         NanoCpus: Math.round(input.cpuPercent / 100 * 1_000_000_000),
+      },
+    });
+    return container.id;
+  }
+
+  private async createSixmServer(input: DockerServerInput, serverDir: string) {
+    const runtime = sixmRuntime(input);
+    await this.ensureImage(runtime.Image);
+    const directory = await lstat(serverDir);
+    if (!directory.isDirectory()) throw new Error('Dossier SixM invalide.');
+    if (process.getuid?.() === 0) await chown(serverDir, 1000, 1000);
+    const key = `${input.port}/${input.ports[0]!.protocol}`;
+    const hostDir = path.join(padockEnv('HOST_SERVERS_DIR') || this.dataDir, input.id);
+    const container = await this.docker.createContainer({
+      ...runtime, name: this.containerName(input.id), WorkingDir: '/data',
+      User: '1000:1000', OpenStdin: true, StdinOnce: false, Tty: true, StopSignal: 'SIGINT',
+      Labels: {
+        'padock.managed': 'true', 'padock.platform': 'sixm', 'padock.server-id': input.id,
+        'padock.server-name': input.name, 'padock.memory-mb': String(input.memoryMb),
+        'padock.disk-mb': String(input.diskMb), 'padock.cpu-percent': String(input.cpuPercent),
+      },
+      ExposedPorts: { [key]: {} },
+      HostConfig: {
+        Binds: [`${hostDir}:/data`], LogConfig: boundedLogs(),
+        PortBindings: { [key]: [{ HostPort: String(input.port) }] },
+        CapDrop: ['ALL'], SecurityOpt: ['no-new-privileges:true'],
+        RestartPolicy: { Name: 'unless-stopped' },
+        Memory: input.memoryMb * 1024 ** 2, MemorySwap: input.memoryMb * 1024 ** 2,
+        NanoCpus: Math.round(input.cpuPercent * 10_000_000),
       },
     });
     return container.id;
@@ -189,6 +226,7 @@ export class NodeDocker {
       Tty: true,
       ExposedPorts: exposedPorts,
       HostConfig: {
+        LogConfig: boundedLogs(),
         Binds: [`${serverDir}:/data`],
         PortBindings: portBindings,
         RestartPolicy: { Name: 'unless-stopped' },
@@ -234,7 +272,12 @@ export class NodeDocker {
       name: `padock-install-${input.id}-${Date.now()}`,
       Image: STEAMCMD_IMAGE,
       Cmd: ['+force_install_dir', '/data/server', '+login', 'anonymous', ...windowsDepot, '+app_update', String(input.steam!.appId), 'validate', '+quit'],
-      HostConfig: { Binds: [`${serverDir}:/data`] },
+      HostConfig: {
+        Binds: [`${serverDir}:/data`], LogConfig: boundedLogs(),
+        Memory: input.memoryMb * 1024 * 1024,
+        MemorySwap: input.memoryMb * 1024 * 1024,
+        NanoCpus: Math.round(input.cpuPercent / 100 * 1_000_000_000),
+      },
     });
     try {
       await installer.start();
@@ -327,15 +370,20 @@ export class NodeDocker {
       }
     }
     if (action === 'start') await container.start();
-    if (action === 'stop') await container.stop({ t: 20 });
-    if (action === 'restart') await container.restart({ t: 20 });
+    if (action === 'stop') await container.stop({ t: 60 });
+    if (action === 'restart') await container.restart({ t: 60 });
     if (action === 'kill') await container.kill();
+    this.statsCache.delete(id);
+    this.diskUsageCache.delete(id);
+    this.networkCounters.delete(id);
   }
 
   async remove(id: string) {
     try { await (await this.container(id)).remove({ force: true }); }
     catch (error) { if ((error as { statusCode?: number }).statusCode !== 404) throw error; }
     this.networkCounters.delete(id);
+    this.statsCache.delete(id);
+    this.diskUsageCache.delete(id);
   }
 
   async updateResources(id: string, input: { memoryMb: number; cpuPercent: number; diskMb: number }) {
@@ -347,7 +395,7 @@ export class NodeDocker {
     const container = await this.container(id);
     const info = await container.inspect();
     const originalEnv = info.Config.Env ?? [];
-    const env = readLabel(info.Config.Labels, 'platform') === 'steamcmd'
+    const env = containerPlatform(info.Config.Labels) !== 'minecraft'
       ? originalEnv
       : originalEnv.filter((entry) => !['MEMORY=', 'INIT_MEMORY=', 'MAX_MEMORY='].some((prefix) => entry.startsWith(prefix))).concat(javaMemoryEnvironment(input.memoryMb));
     const labels: Record<string, string> = {
@@ -368,17 +416,59 @@ export class NodeDocker {
     await (await this.container(id)).update({ RestartPolicy: input.enabled ? { Name: 'on-failure', MaximumRetryCount: input.maxRestarts } : { Name: 'no', MaximumRetryCount: 0 } });
   }
 
+  async optimization(id: string) {
+    const info = await (await this.container(id)).inspect();
+    const env = info.Config.Env ?? [];
+    return {
+      profile: info.Config.Labels?.['padock.optimization-profile'] ?? 'manual',
+      viewDistance: env.find((entry) => entry.startsWith('VIEW_DISTANCE='))?.split('=')[1],
+      simulationDistance: env.find((entry) => entry.startsWith('SIMULATION_DISTANCE='))?.split('=')[1],
+    };
+  }
+
+  async configureOptimization(id: string, settings: NonNullable<DockerServerInput['optimization']>) {
+    const container = await this.container(id);
+    const info = await container.inspect();
+    if (info.State.Running) throw Object.assign(new Error('Arrêtez le serveur avant de modifier son profil.'), { statusCode: 409 });
+    if (containerPlatform(info.Config.Labels) !== 'minecraft') throw Object.assign(new Error('Ce profil est réservé à Minecraft.'), { statusCode: 400 });
+    const originalEnv = info.Config.Env ?? [];
+    if (settings.profile !== 'manual' && originalEnv.some((entry) => ['OVERRIDE_SERVER_PROPERTIES=false', 'SKIP_SERVER_PROPERTIES=true'].includes(entry))) {
+      throw Object.assign(new Error('Le conteneur désactive la gestion de server.properties : utilisez la configuration manuelle.'), { statusCode: 409 });
+    }
+    const env = originalEnv.filter((entry) => !entry.startsWith('VIEW_DISTANCE=') && !entry.startsWith('SIMULATION_DISTANCE=')).concat(optimizationEnvironment(settings));
+    const labels = { ...info.Config.Labels, 'padock.optimization-profile': settings.profile };
+    await container.remove({ force: true });
+    try { await this.recreate(info, env, labels); }
+    catch (error) {
+      await this.recreate(info, originalEnv, info.Config.Labels ?? {}).catch(() => undefined);
+      throw error;
+    }
+    return { ok: true };
+  }
+
   async repair(input: DockerServerInput) {
     const current = await this.state(input.id);
     if (current.status === 'running' || current.status === 'starting') {
       throw Object.assign(new Error('Arrêtez le serveur avant de réparer son conteneur.'), { statusCode: 409 });
     }
     if (current.status === 'missing') {
-      const serverPack = await existingServerPack(this.dataDir, input.id);
+      const serverPack = input.platform === 'minecraft' ? await existingServerPack(this.dataDir, input.id) : undefined;
       await this.create(input, serverPack);
       return;
     }
 
+    if (input.platform === 'sixm') {
+      const currentContainer = await this.container(input.id);
+      const info = await currentContainer.inspect();
+      await this.ensureImage(sixmRuntime(input).Image);
+      await currentContainer.remove({ force: true });
+      try { await this.create(input); }
+      catch (error) {
+        await this.recreate(info, info.Config.Env ?? [], info.Config.Labels ?? {}).catch(() => undefined);
+        throw error;
+      }
+      return;
+    }
     if (input.platform === 'steamcmd') {
       await (await this.container(input.id)).remove({ force: true });
       await this.create(input);
@@ -435,7 +525,7 @@ export class NodeDocker {
   async command(id: string, command: string) {
     const container = await this.container(id);
     const info = await container.inspect();
-    if (readLabel(info.Config.Labels, 'platform') === 'steamcmd') {
+    if (containerPlatform(info.Config.Labels) !== 'minecraft') {
       const stream = await container.attach({ stream: true, stdin: true, stdout: false, stderr: false, hijack: true });
       stream.write(`${command}\n`);
       stream.end();
@@ -466,7 +556,7 @@ export class NodeDocker {
   async updatePorts(id: string, ports: Array<{ internalPort: number; protocol: 'tcp' | 'udp'; hostPort?: number }>) {
     const container = await this.container(id);
     const info = await container.inspect();
-    if (readLabel(info.Config.Labels, 'platform') === 'steamcmd') throw Object.assign(new Error('Les ports des serveurs SteamCMD sont définis par le preset du jeu.'), { statusCode: 409 });
+    if (containerPlatform(info.Config.Labels) !== 'minecraft') throw Object.assign(new Error('Les ports sont définis par le profil du jeu.'), { statusCode: 409 });
     const current = (info.HostConfig.PortBindings as Record<string, Array<{ HostIp?: string; HostPort?: string }> | null> | undefined) ?? {};
     const gameKey = `${MINECRAFT_INTERNAL_PORT}/tcp`;
     const bindings: Record<string, Array<{ HostIp?: string; HostPort?: string }>> = {};
@@ -479,10 +569,10 @@ export class NodeDocker {
       bindings[key] = [{ HostIp: undefined, HostPort: String(hostPort) }];
       exposed[key] = {};
     }
-    info.Config.ExposedPorts = exposed;
-    info.HostConfig.PortBindings = bindings;
     const originalExposed = info.Config.ExposedPorts;
     const originalBindings = info.HostConfig.PortBindings;
+    info.Config.ExposedPorts = exposed;
+    info.HostConfig.PortBindings = bindings;
     await container.remove({ force: true });
     try { await this.recreate(info, info.Config.Env ?? [], info.Config.Labels ?? {}); }
     catch (error) {
@@ -499,10 +589,14 @@ export class NodeDocker {
 
   async platform(id: string) {
     const info = await (await this.container(id)).inspect();
-    return readLabel(info.Config.Labels, 'platform') === 'steamcmd' ? 'steamcmd' as const : 'minecraft' as const;
+    return containerPlatform(info.Config.Labels);
   }
 
   async stats(id: string) {
+    return this.statsCache.get(id, () => this.readStats(id));
+  }
+
+  private async readStats(id: string) {
     const value = await (await this.container(id)).stats({ stream: false });
     const cpuDelta = value.cpu_stats.cpu_usage.total_usage - value.precpu_stats.cpu_usage.total_usage;
     const systemDelta = value.cpu_stats.system_cpu_usage - value.precpu_stats.system_cpu_usage;
@@ -528,14 +622,10 @@ export class NodeDocker {
   }
 
   async diskUsage(id: string) {
-    const cached = this.diskUsageCache.get(id);
-    if (cached && cached.expiresAt > Date.now()) return cached.bytes;
-    try {
-      const bytes = await directorySize(path.join(this.dataDir, id));
-      this.diskUsageCache.set(id, { bytes, expiresAt: Date.now() + 60_000 });
-      return bytes;
-    }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+    return this.diskUsageCache.get(id, async () => {
+      try { return await directorySize(path.join(this.dataDir, id)); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+    });
   }
 
   private async container(id: string) {
@@ -557,12 +647,14 @@ export class NodeDocker {
   private async recreate(info: Docker.ContainerInspectInfo, env: string[], labels: Record<string, string>, memoryMb?: number, cpuPercent?: number) {
     const memoryBytes = memoryMb ? memoryMb * 1024 * 1024 : info.HostConfig.Memory;
     const originalPortBindings = info.HostConfig.PortBindings as Record<string, Array<{ HostIp?: string; HostPort?: string }> | null> | undefined;
-    const portBindings = GATEWAY_ENABLED && readLabel(labels, 'platform') !== 'steamcmd'
+    const portBindings = GATEWAY_ENABLED && containerPlatform(labels) === 'minecraft'
       ? Object.fromEntries(Object.entries(originalPortBindings ?? {}).map(([key, bindings]) => [key, bindings?.map((binding) => key === `${MINECRAFT_INTERNAL_PORT}/tcp` ? { ...binding, HostIp: GATEWAY_BACKEND_BIND } : { ...binding }) ?? []]))
       : info.HostConfig.PortBindings;
     await this.docker.createContainer({
       name: info.Name.replace(/^\//, ''),
       Image: info.Config.Image,
+      User: info.Config.User,
+      StopSignal: containerPlatform(labels) === 'sixm' ? 'SIGINT' : undefined,
       Env: env,
       Labels: labels,
       ExposedPorts: info.Config.ExposedPorts,
@@ -573,7 +665,11 @@ export class NodeDocker {
       StdinOnce: info.Config.StdinOnce,
       Tty: info.Config.Tty,
       HostConfig: {
+        LogConfig: info.HostConfig.LogConfig?.Type && info.HostConfig.LogConfig.Type !== 'json-file'
+          ? info.HostConfig.LogConfig : boundedLogs(),
         Binds: info.HostConfig.Binds,
+        CapDrop: info.HostConfig.CapDrop,
+        SecurityOpt: info.HostConfig.SecurityOpt,
         PortBindings: portBindings,
         RestartPolicy: info.HostConfig.RestartPolicy,
         Memory: memoryBytes,
@@ -606,6 +702,23 @@ async function downloadAsset(url: string) {
   const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) throw new Error(`Téléchargement BO3/T7x échoué (${response.status}) : ${url}`);
   return Buffer.from(await response.arrayBuffer());
+}
+
+function containerPlatform(labels: Record<string, string>) {
+  const platform = readLabel(labels, 'platform');
+  return platform === 'steamcmd' || platform === 'sixm' ? platform : 'minecraft';
+}
+
+function boundedLogs() {
+  return { Type: 'json-file', Config: { 'max-size': '10m', 'max-file': '3' } };
+}
+
+function optimizationEnvironment(settings?: DockerServerInput['optimization']) {
+  if (!settings || settings.profile === 'manual') return [];
+  return [
+    ...(settings.viewDistance ? [`VIEW_DISTANCE=${settings.viewDistance}`] : []),
+    ...(settings.simulationDistance ? [`SIMULATION_DISTANCE=${settings.simulationDistance}`] : []),
+  ];
 }
 
 export function javaMemoryEnvironment(containerMemoryMb: number) {

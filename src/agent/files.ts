@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chown, cp, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, chown, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as tar from 'tar';
 
@@ -44,7 +44,7 @@ export class ServerFiles {
 
   async write(serverId: string, relative: string, content: string) {
     const target = this.target(serverId, relative);
-    await this.assertSafeParents(serverId, path.dirname(target));
+    await this.assertNotSymlink(target);
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, content, 'utf8');
     await this.applyOwnership(serverId, target);
@@ -52,7 +52,7 @@ export class ServerFiles {
 
   async writeBuffer(serverId: string, relative: string, content: Buffer) {
     const target = this.target(serverId, relative);
-    await this.assertSafeParents(serverId, path.dirname(target));
+    await this.assertNotSymlink(target);
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, content);
     await this.applyOwnership(serverId, target);
@@ -119,6 +119,7 @@ export class ServerFiles {
   async listInstalled(serverId: string, kind: 'plugin' | 'mod') {
     const folder = kind === 'plugin' ? 'plugins' : 'mods';
     const directory = this.target(serverId, folder);
+    await this.assertNotSymlink(directory);
     await mkdir(directory, { recursive: true });
     return (await this.list(serverId, folder)).filter((entry) => entry.type === 'file' && entry.name.toLowerCase().endsWith('.jar'));
   }
@@ -127,6 +128,7 @@ export class ServerFiles {
     if (!/^[\w .+()\[\]-]{1,180}\.jar$/i.test(filename)) throw httpError(400, 'Nom de fichier d’extension invalide.');
     const folder = kind === 'plugin' ? 'plugins' : 'mods';
     const target = this.target(serverId, `${folder}/${filename}`);
+    await this.assertNotSymlink(target);
     await mkdir(path.dirname(target), { recursive: true });
     await this.download(url, target, expectedHash, algorithm, 512 * 1024 * 1024);
     await this.applyOwnership(serverId, target);
@@ -142,6 +144,7 @@ export class ServerFiles {
     await mkdir(this.target(serverId, ''), { recursive: true });
     const relative = `.padock/server-packs/${fileId}-${safeName}`;
     const target = this.target(serverId, relative);
+    await this.assertNotSymlink(target);
     await this.download(url, target, expectedHash, algorithm, 4 * 1024 * 1024 * 1024);
     await this.applyOwnership(serverId, target);
     const info = await stat(target);
@@ -159,6 +162,7 @@ export class ServerFiles {
 
   async createBackup(serverId: string, requestedName?: string) {
     const source = this.target(serverId, '');
+    await this.assertNotSymlink(source);
     const directory = this.backupDirectory(serverId);
     await mkdir(directory, { recursive: true });
     const label = (requestedName ?? 'backup').normalize('NFKD').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'backup';
@@ -171,7 +175,41 @@ export class ServerFiles {
 
   async restoreBackup(serverId: string, backupId: string) {
     const archive = this.backupTarget(serverId, backupId);
-    await tar.x({ file: archive, cwd: this.target(serverId, ''), preservePaths: false });
+    const destination = this.target(serverId, '');
+    await this.assertNotSymlink(destination);
+    const owner = await stat(destination);
+    const staging = await mkdtemp(path.join(path.dirname(destination), '.padock-restore-'));
+    const extracted = path.join(staging, 'data');
+    const previous = path.join(staging, 'previous');
+    let previousMoved = false;
+    try {
+      await mkdir(extracted);
+      // Validate before touching live data; restored links must not escape the server sandbox.
+      let invalidEntry = false;
+      await tar.t({ file: archive, strict: true, onReadEntry: (entry) => {
+        const name = entry.path.replace(/\\/g, '/');
+        if (name.startsWith('/') || /^[a-z]:/i.test(name) || name.split('/').includes('..') || !['File', 'OldFile', 'Directory'].includes(entry.type)) {
+          invalidEntry = true;
+        }
+      } });
+      if (invalidEntry) throw httpError(400, 'La sauvegarde contient un chemin ou un lien non autorisé.');
+      await tar.x({ file: archive, cwd: extracted, preservePaths: false, strict: true });
+      await chmod(extracted, owner.mode & 0o777);
+      await chown(extracted, owner.uid, owner.gid).catch((error) => { if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error; });
+      await this.assertNotSymlink(destination);
+      await rename(destination, previous);
+      previousMoved = true;
+      try { await rename(extracted, destination); }
+      catch (error) {
+        try { await rename(previous, destination); previousMoved = false; }
+        catch (rollbackError) { throw new AggregateError([error, rollbackError], `Restauration interrompue. Les données précédentes sont conservées dans ${previous}.`); }
+        throw error;
+      }
+      previousMoved = false;
+    } finally {
+      // A failed rollback must retain the previous directory for recovery.
+      if (!previousMoved) await rm(staging, { recursive: true, force: true });
+    }
   }
 
   async deleteBackup(serverId: string, backupId: string) {
@@ -205,12 +243,13 @@ export class ServerFiles {
 
   async cloneServer(sourceId: string, destinationId: string) {
     const source = this.target(sourceId, ''); const destination = this.target(destinationId, '');
+    await this.assertNotSymlink(source); await this.assertNotSymlink(destination);
     await mkdir(destination, { recursive: true });
     await cp(source, destination, { recursive: true, force: true, filter: (item) => !item.includes(`${path.sep}.padock${path.sep}server-packs${path.sep}`) || item.endsWith('.zip') });
     await this.applyOwnership(destinationId, destination);
   }
 
-  async deleteServerData(serverId: string) { await rm(this.target(serverId, ''), { recursive: true, force: true }); }
+  async deleteServerData(serverId: string) { const target = this.target(serverId, ''); await this.assertNotSymlink(target); await rm(target, { recursive: true, force: true }); }
 
   private target(serverId: string, relative: string) {
     if (!/^[a-f0-9]{8}$/.test(serverId)) throw httpError(400, 'Identifiant de serveur invalide.');
@@ -236,17 +275,20 @@ export class ServerFiles {
   }
 
   private async assertNotSymlink(target: string) {
-    try { if ((await lstat(target)).isSymbolicLink()) throw httpError(400, 'Les liens symboliques ne sont pas autorisés.'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const root = path.resolve(this.serversDir);
+    const relative = path.relative(root, target);
+    if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) throw httpError(400, 'Chemin hors du serveur.');
+    let current = root;
+    for (const part of ['', ...relative.split(path.sep).filter(Boolean)]) {
+      if (part) current = path.join(current, part);
+      try { if ((await lstat(current)).isSymbolicLink()) throw httpError(400, 'Les liens symboliques ne sont pas autorisés.'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    }
   }
 
   private async assertSafeParents(serverId: string, directory: string) {
-    const base = this.target(serverId, '');
-    let current = directory;
-    while (current !== base && current.startsWith(base)) {
-      await this.assertNotSymlink(current);
-      current = path.dirname(current);
-    }
+    this.target(serverId, path.relative(this.target(serverId, ''), directory));
+    await this.assertNotSymlink(directory);
   }
 
   private async applyOwnership(serverId: string, target: string) {

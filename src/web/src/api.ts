@@ -1,8 +1,8 @@
 export interface Server {
   id: string;
   name: string;
-  platform: 'minecraft' | 'steamcmd';
-  software: 'PAPER' | 'VANILLA' | 'PURPUR' | 'FABRIC' | 'FORGE' | 'NEOFORGE' | 'CUSTOM' | 'STEAMCMD';
+  platform: 'minecraft' | 'steamcmd' | 'sixm';
+  software: 'PAPER' | 'VANILLA' | 'PURPUR' | 'FABRIC' | 'FORGE' | 'NEOFORGE' | 'CUSTOM' | 'STEAMCMD' | 'SIXM';
   version: string;
   memoryMb: number;
   cpuPercent: number;
@@ -41,6 +41,7 @@ export interface SteamGamePreset {
   ports: Array<{ name: string; internalPort: number; allocationOffset: number; protocol: 'tcp' | 'udp' }>;
   requiredAllocations: number;
   recommendedMemoryMb: number;
+  recommendedCpuPercent: number;
   recommendedDiskMb: number;
 }
 
@@ -67,6 +68,7 @@ export interface NodeRecord {
   allocations: { total: number; used: number; reserved?: number; free: number };
   capacity?: { memoryMb: number; diskMb: number; maxMemoryMb?: number; maxDiskMb?: number; serverCount: number };
   health?: {
+    sixm?: { ready: boolean; message?: string };
     hostname: string;
     version: string;
     memory: { total: number; free: number };

@@ -32,6 +32,7 @@ interface SftpAccessPolicy { paths: string[]; readOnly: boolean }
 export class SftpAccountRegistry {
   private accounts = new Map<string, AgentSftpAccount>();
   private queue: Promise<void> = Promise.resolve();
+  private listeners = new Set<(id: string) => void>();
 
   constructor(private readonly file: string) {}
 
@@ -49,28 +50,44 @@ export class SftpAccountRegistry {
     return [...this.accounts.values()].filter((account) => !serverId || account.serverId === serverId).map((account) => ({ ...account, paths: [...account.paths] }));
   }
 
+  isCurrent(account: AgentSftpAccount) {
+    const current = this.accounts.get(account.id);
+    return Boolean(current?.enabled && current.serverId === account.serverId && current.username === account.username
+      && current.passwordHash === account.passwordHash && current.salt === account.salt
+      && current.readOnly === account.readOnly && JSON.stringify(current.paths) === JSON.stringify(account.paths));
+  }
+
+  onChange(listener: (id: string) => void) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private notify(id: string) { for (const listener of this.listeners) listener(id); }
+
   async upsert(input: AgentSftpAccount) {
     const account = normalizeAccount(input);
     const duplicate = [...this.accounts.values()].find((item) => item.id !== account.id && item.username.toLowerCase() === account.username.toLowerCase());
     if (duplicate) throw new Error('Ce nom d’utilisateur SFTP est déjà utilisé sur ce nœud.');
     this.accounts.set(account.id, account);
+    this.notify(account.id);
     await this.save();
     return { ...account, paths: [...account.paths] };
   }
 
   async remove(id: string) {
     this.accounts.delete(id);
+    this.notify(id);
     await this.save();
   }
 
   async removeServer(serverId: string) {
-    for (const [id, account] of this.accounts) if (account.serverId === serverId) this.accounts.delete(id);
+    for (const [id, account] of this.accounts) if (account.serverId === serverId) { this.accounts.delete(id); this.notify(id); }
     await this.save();
   }
 
   async authenticate(username: string, password: string) {
     const account = [...this.accounts.values()].find((item) => item.enabled && item.username.toLowerCase() === username.toLowerCase());
-    if (!account || !(await verifyPassword(password, account.salt, account.passwordHash))) return undefined;
+    if (!account || !(await verifyPassword(password, account.salt, account.passwordHash)) || !this.isCurrent(account)) return undefined;
     return { ...account, paths: [...account.paths] };
   }
 
@@ -100,6 +117,9 @@ export async function startSftpServer(options: {
   const keepaliveCountMax = boundedInteger(options.keepaliveCountMax, 20, 1, 100);
   const server = new Server({ hostKeys: [hostKey], ident: 'SSH-2.0-Padock_SFTP_1.2.0', keepaliveInterval, keepaliveCountMax }, (client, info) => {
     let account: AgentSftpAccount | undefined;
+    const accessActive = () => Boolean(account && options.accounts.isCurrent(account));
+    const unsubscribe = options.accounts.onChange((id) => { if (account?.id === id && !accessActive()) client.end(); });
+    client.once('close', unsubscribe);
     const connectionLabel = () => `${account?.username ?? 'non-authentifié'}@${info.ip}`;
 
     client.on('authentication', (context) => {
@@ -109,7 +129,7 @@ export async function startSftpServer(options: {
       void options.accounts.authenticate(context.username, context.password).then(async (authenticated) => {
         if (!authenticated) return context.reject(['password']);
         const info = await stat(path.join(options.serversDir, authenticated.serverId));
-        if (!info.isDirectory()) return context.reject(['password']);
+        if (!info.isDirectory() || !options.accounts.isCurrent(authenticated)) return context.reject(['password']);
         account = authenticated;
         context.accept();
       }).catch(() => context.reject(['password']));
@@ -120,8 +140,8 @@ export async function startSftpServer(options: {
         const session = accept();
         session.on('error', (error: Error) => options.log(`Erreur de session SFTP ${connectionLabel()} : ${error.message}`));
         session.on('sftp', (acceptSftp) => {
-          if (!account) return;
-          serveSftp(acceptSftp(), path.resolve(options.serversDir, account.serverId), { paths: account.paths, readOnly: account.readOnly }, (error) => options.log(`Erreur du canal SFTP ${connectionLabel()} : ${error.message}`));
+          if (!account || !accessActive()) { client.end(); return; }
+          serveSftp(acceptSftp(), path.resolve(options.serversDir, account.serverId), { paths: account.paths, readOnly: account.readOnly }, (error) => options.log(`Erreur du canal SFTP ${connectionLabel()} : ${error.message}`), accessActive);
         });
       });
     });
@@ -137,11 +157,14 @@ export async function startSftpServer(options: {
   return server;
 }
 
-function serveSftp(sftp: SFTPWrapper, base: string, access: SftpAccessPolicy, onError: (error: Error) => void) {
+function serveSftp(sftp: SFTPWrapper, base: string, access: SftpAccessPolicy, onError: (error: Error) => void, accessActive: () => boolean) {
   const resources = new Map<number, OpenResource>();
   let nextHandle = 1;
+  let closed = false;
   const respond = (requestId: number, task: () => Promise<void>) => {
+    if (closed || !accessActive()) return;
     void task().catch((error) => {
+      if (closed || !accessActive()) return;
       const mapped = mapError(error);
       sftp.status(requestId, mapped.code, mapped.message);
     });
@@ -199,6 +222,7 @@ function serveSftp(sftp: SFTPWrapper, base: string, access: SftpAccessPolicy, on
     await assertNoSymlink(base, target, true);
     if (writable) await mkdir(path.dirname(target), { recursive: true });
     const file = await open(target, mode, attrs.mode ? attrs.mode & 0o777 : 0o664);
+    if (closed || !accessActive()) { await file.close(); return; }
     const handleId = nextHandle++;
     resources.set(handleId, { type: 'file', file, target, writable });
     sftp.handle(requestId, encodeHandle(handleId));
@@ -301,6 +325,7 @@ function serveSftp(sftp: SFTPWrapper, base: string, access: SftpAccessPolicy, on
   sftp.on('EXTENDED', (requestId) => sftp.status(requestId, STATUS.OP_UNSUPPORTED));
   sftp.on('error', onError);
   sftp.on('close', () => {
+    closed = true;
     for (const resource of resources.values()) if (resource.type === 'file') void resource.file.close().then(() => resource.writable ? applyOwner(base, resource.target) : undefined).catch(() => undefined);
     resources.clear();
   });
