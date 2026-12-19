@@ -47,6 +47,27 @@ try {
   assert.equal(await readFile(path.join(dir, 'sentinel'), 'utf8'), 'preserved');
   assert.equal(current.Labels['padock.platform'], 'sixm');
   console.log('SixM: Docker options, console, resources and repair passed (mock Docker).');
+
+  const faster = { ...input, platform: 'fastermp', software: 'FASTERMP', version: 'p11.200',
+    ports: [{ ...input.ports[0], name: 'FasterMP', protocol: 'udp' }] };
+  await node.create(faster);
+  assert.equal(await node.platform(input.id), 'fastermp');
+  assert.equal(current.Image, 'ghcr.io/traidy2222/fastermp-server:p11.200');
+  assert.equal(current.Entrypoint, undefined);
+  assert.deepEqual(current.HostConfig.PortBindings, { '31234/udp': [{ HostPort: '31234' }] });
+  assert.ok(current.Cmd.includes('0.0.0.0:31234'));
+  assert.ok(current.Cmd.includes('friends'));
+  await writeFile(path.join(dir, 'sixm-server'), 'local build');
+  await node.repair({ ...faster, version: 'p11.200-local' });
+  assert.deepEqual(current.Entrypoint, ['/usr/bin/tini']);
+  assert.equal(current.Cmd[1], '/data/sixm-server');
+  assert.equal(await readFile(path.join(dir, 'sixm-server'), 'utf8'), 'local build');
+  const item = { Id: 'abcdef', Names: ['/padock-' + input.id], Labels: { ...current.Labels, 'padock.fastermp-import': 'p11.200' } };
+  node.docker.listContainers = async () => [item];
+  assert.deepEqual(await node.fastermpImports(), [{ id: input.id, name: input.name, port: 31234, memoryMb: 2048, cpuPercent: 200, diskMb: 5120 }]);
+  current.HostConfig.Binds = ['/home:/data'];
+  assert.deepEqual(await node.fastermpImports(), []);
+  console.log('FasterMP: UDP, custom binary, repair and import path validation passed.');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

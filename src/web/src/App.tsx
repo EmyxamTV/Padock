@@ -189,7 +189,7 @@ export function App() {
         : section === 'profile' ? <ProfileView user={me!} onChanged={(user) => { setMe(user); setUsers((current) => current.map((item) => item.id === user.id ? user : item)); }} />
         : <Dashboard servers={servers} nodes={nodes} admin={canCreateServers} onSelect={setSelectedId} onCreate={openCreate} />}
     </main>
-    {creating && <CreateServer gateway={gateway} servers={servers} nodes={nodes} users={canManageAllServers ? directory : [{ id: me!.id, username: me!.username, email: me!.email }]} busy={creatingServer} submitError={createError} onClose={() => { if (!creatingServer) { setCreating(false); setCreateError(''); } }} onSubmit={handleCreate} />}
+    {creating && <CreateServer onImported={me?.role === 'admin' ? (server) => { setServers((current) => [...current.filter((item) => item.id !== server.id), server]); setCreating(false); setSelectedId(server.id); } : undefined} gateway={gateway} servers={servers} nodes={nodes} users={canManageAllServers ? directory : [{ id: me!.id, username: me!.username, email: me!.email }]} busy={creatingServer} submitError={createError} onClose={() => { if (!creatingServer) { setCreating(false); setCreateError(''); } }} onSubmit={handleCreate} />}
   </div>;
 }
 

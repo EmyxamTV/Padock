@@ -65,8 +65,8 @@ const createSchema = z.object({
   optimization: z.object({ profile: z.enum(['manual', 'balanced', 'low-load']), viewDistance: z.number().int().min(2).max(32).optional(), simulationDistance: z.number().int().min(2).max(32).optional() }).optional(),
   id: idSchema,
   name: z.string().min(2).max(40),
-  platform: z.enum(['minecraft', 'steamcmd', 'sixm']).default('minecraft'),
-  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD', 'SIXM']),
+  platform: z.enum(['minecraft', 'steamcmd', 'sixm', 'fastermp']).default('minecraft'),
+  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD', 'SIXM', 'FASTERMP']),
   version: z.string().min(1).max(30),
   memoryMb: z.number().int().min(1024).max(65536),
   cpuPercent: z.number().int().min(10).max(1600),
@@ -88,7 +88,11 @@ const createSchema = z.object({
   serverPack: serverPackSchema.optional(),
 })
   .refine((value) => value.platform !== 'steamcmd' || value.software === 'STEAMCMD' && Boolean(value.steam), { message: 'Configuration SteamCMD incomplète.', path: ['steam'] })
-  .refine((value) => value.platform !== 'minecraft' || !['STEAMCMD', 'SIXM'].includes(value.software) && !value.steam, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'minecraft' || !['STEAMCMD', 'SIXM', 'FASTERMP'].includes(value.software) && !value.steam, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'fastermp' || value.software === 'FASTERMP' && !value.steam && !value.optimization
+    && ['p11.200', 'p11.200-local'].includes(value.version)
+    && value.ports.length === 1 && value.ports[0]?.protocol === 'udp' && value.ports[0].hostPort === value.port && value.ports[0].internalPort === value.port,
+    { message: 'Configuration ou port UDP FasterMP invalide.', path: ['ports'] })
   .refine((value) => value.platform !== 'sixm' || value.software === 'SIXM' && !value.steam && !value.optimization
     && value.ports.length === 1 && value.ports[0]?.protocol === 'tcp' && value.ports[0].hostPort === value.port && value.ports[0].internalPort === value.port,
     { message: 'Configuration ou port SixM invalide.', path: ['ports'] })
@@ -96,11 +100,14 @@ const createSchema = z.object({
   .refine((value) => value.software !== 'CUSTOM' || !value.serverPack, { message: 'Un jar personnalisé est incompatible avec un server pack.', path: ['serverPack'] })
   .refine((value) => !gatewayEnabled || value.ports.every((item) => item.hostPort !== gatewayPort), { message: `Le port ${gatewayPort} est réservé à la passerelle Minecraft.`, path: ['ports'] });
 
+app.get('/v1/fastermp/imports', async () => docker.fastermpImports());
+
 app.get('/v1/health', async () => {
   let dockerReady = true;
   try { await docker.health(); } catch { dockerReady = false; }
   return {
     sixm: sixmHealth(),
+    fastermp: { ready: process.platform === 'linux' && process.arch === 'x64' },
     ok: true, docker: dockerReady, hostname: os.hostname(), version: '1.0.0', sftp: { enabled: sftpEnabled, port: sftpPort }, curseForge: { configured: Boolean(curseForgeApiKey) }, gateway: { enabled: gatewayEnabled, port: gatewayPort },
     backups: { remoteConfigured: objectStore.configured }, memory: { total: os.totalmem(), free: os.freemem() },
     cpu: { cores: os.cpus().length, load: os.loadavg() },

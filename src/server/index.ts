@@ -113,8 +113,8 @@ const sftpAccountUpdateSchema = z.object({
 const serverSchema = z.object({
   optimizationProfile: z.enum(['manual', 'balanced', 'low-load']).default('manual'),
   name: z.string().trim().min(2).max(40).regex(/^[\p{L}\p{N} _.-]+$/u),
-  platform: z.enum(['minecraft', 'steamcmd', 'sixm']).default('minecraft'),
-  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD', 'SIXM']).default('PAPER'),
+  platform: z.enum(['minecraft', 'steamcmd', 'sixm', 'fastermp']).default('minecraft'),
+  software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE', 'CUSTOM', 'STEAMCMD', 'SIXM', 'FASTERMP']).default('PAPER'),
   version: z.string().trim().min(1).max(30).default('LATEST'),
   memoryMb: z.number().int().min(1024).max(65536),
   cpuPercent: z.number().int().min(10).max(1600).default(100),
@@ -128,8 +128,9 @@ const serverSchema = z.object({
   steamGameId: z.string().regex(/^[a-z0-9-]{2,50}$/).optional(),
 })
   .refine((value) => value.platform !== 'steamcmd' || value.software === 'STEAMCMD' && Boolean(value.steamGameId), { message: 'Choisissez un jeu SteamCMD.', path: ['steamGameId'] })
-  .refine((value) => value.platform !== 'minecraft' || !['STEAMCMD', 'SIXM'].includes(value.software) && !value.steamGameId, { message: 'Configuration Minecraft invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'minecraft' || !['STEAMCMD', 'SIXM', 'FASTERMP'].includes(value.software) && !value.steamGameId, { message: 'Configuration Minecraft invalide.', path: ['software'] })
   .refine((value) => value.platform !== 'sixm' || value.software === 'SIXM' && !value.steamGameId && value.optimizationProfile === 'manual', { message: 'Configuration SixM invalide.', path: ['software'] })
+  .refine((value) => value.platform !== 'fastermp' || value.software === 'FASTERMP' && !value.steamGameId && value.optimizationProfile === 'manual', { message: 'Configuration FasterMP invalide.', path: ['software'] })
   .refine((value) => value.platform === 'minecraft' || !value.subdomain && !value.modpack, { message: 'Les domaines Gate et les modpacks sont réservés aux serveurs Minecraft.', path: ['platform'] })
   .refine((value) => value.software !== 'CUSTOM' || value.platform === 'minecraft', { message: 'Le logiciel « Jar personnalisé » nécessite la plateforme Minecraft.', path: ['software'] })
   .refine((value) => value.software !== 'CUSTOM' || !value.modpack, { message: 'Les modpacks CurseForge sont incompatibles avec un jar personnalisé.', path: ['modpack'] });
@@ -626,7 +627,7 @@ app.post('/api/templates', { preHandler: [auth, requirePanelPermission('servers.
 
 app.post('/api/servers/:id/template', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
-  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
+  if (['sixm', 'fastermp'].includes(server.platform)) return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour ce jeu.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Les modèles SteamCMD seront disponibles dans une prochaine version.' });
   const parsed = z.object({ name: z.string().trim().min(2).max(50), description: z.string().trim().max(200).default('') }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Nom de modèle invalide.' });
@@ -668,6 +669,56 @@ app.get('/api/curseforge/modpacks', { preHandler: [auth, requirePanelPermission(
   };
 });
 
+const fastermpCandidate = z.object({
+  id: z.string().regex(/^[a-f0-9]{8}$/), name: z.string().trim().min(2).max(40).regex(/^[\p{L}\p{N} _.-]+$/u),
+  port: z.number().int().min(1024).max(65535), memoryMb: z.number().int().min(1024).max(65536),
+  diskMb: z.number().int().min(1024).max(1048576), cpuPercent: z.number().int().min(10).max(1600),
+});
+
+app.get('/api/nodes/:id/fastermp', { preHandler: [auth, requireAdministrator] }, async (request, reply) => {
+  const node = store.snapshot.nodes.find((item) => item.id === (request.params as { id: string }).id);
+  if (!node) return reply.code(404).send({ error: 'Nœud introuvable.' });
+  const items = await new NodeClient(node).fastermpImports();
+  return z.array(fastermpCandidate).parse(items).filter((item) => !findServer(item.id));
+});
+
+app.post('/api/nodes/:id/fastermp/:serverId', { preHandler: [auth, requireAdministrator] }, async (request, reply) => {
+  const { id, serverId } = request.params as { id: string; serverId: string };
+  const node = store.snapshot.nodes.find((item) => item.id === id);
+  if (!node) return reply.code(404).send({ error: 'Nœud introuvable.' });
+  const actor = currentUser(request)!;
+  const client = new NodeClient(node);
+  const candidate = fastermpCandidate.safeParse((await client.fastermpImports()).find((item) => item.id === serverId));
+  if (!candidate.success) return reply.code(409).send({ error: 'Instance FasterMP introuvable ou non conforme.' });
+  const { port, name, memoryMb, cpuPercent, diskMb } = candidate.data;
+  const state = await client.state({ id: serverId });
+  if (state.status === 'missing') return reply.code(409).send({ error: 'Conteneur introuvable.' });
+  const server = await store.transaction((draft) => {
+    const current = draft.nodes.find((item) => item.id === id);
+    if (!current || current.maintenance || current.url !== node.url) throw httpError(409, 'Nœud indisponible.');
+    if (draft.servers.some((item) => item.id === serverId)) throw httpError(409, 'Instance déjà rattachée.');
+    const capacity = checkNodeCapacity(id, memoryMb, diskMb, draft);
+    if (capacity) throw httpError(409, capacity);
+    const matches = draft.allocations.filter((item) => item.nodeId === id && item.port === port);
+    if (matches.length > 1 || matches.some((item) => item.serverId || item.reservationId) || (gateway.enabled && port === gateway.publicPort)) {
+      throw httpError(409, 'Port réservé ou déjà utilisé sur ce nœud.');
+    }
+    const allocation: Allocation = matches[0] ?? { id: randomUUID().slice(0, 8), nodeId: id, ip: '0.0.0.0', port };
+    if (!matches.length) draft.allocations.push(allocation);
+    allocation.serverId = serverId;
+    const added: MinecraftServer = {
+      id: serverId, nodeId: id, name, ownerId: actor.id, memoryMb, cpuPercent, diskMb, port,
+      allocationId: allocation.id, platform: 'fastermp', software: 'FASTERMP', version: 'p11.200-local',
+      ports: [{ name: 'FasterMP', internalPort: port, hostPort: port, protocol: 'udp', allocationId: allocation.id }],
+      crashPolicy: defaultCrashPolicy(), backupPolicy: defaultBackupPolicy(), createdAt: new Date().toISOString(),
+    };
+    draft.servers.push(added);
+    draft.auditLogs.unshift(audit(actor.id, 'server.import', 'server', serverId, { nodeId: id, port }));
+    return added;
+  });
+  return reply.code(201).send({ ...server, status: state.status, permissions: effectiveServerPermissions(actor, server), address: serverAddress(server) });
+});
+
 app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.create')] }, async (request, reply) => {
   const parsed = serverSchema.safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message });
@@ -694,9 +745,11 @@ app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.cr
     return reply.code(409).send({ error: `Le port ${parsed.data.port} ne fait pas partie des allocations configurées sur ce nœud.` });
   }
   const sixm = parsed.data.platform === 'sixm';
-  if (sixm) {
+  const fastermp = parsed.data.platform === 'fastermp';
+  if (sixm || fastermp) {
     const health = await new NodeClient(node).health();
-    if (!health.docker || !health.sixm?.ready) return reply.code(409).send({ error: health.sixm?.message ?? 'SixM ou Docker indisponible sur ce nœud. Vérifiez la configuration de l’agent.' });
+    const support = fastermp ? health.fastermp : health.sixm;
+    if (!health.docker || !support?.ready) return reply.code(409).send({ error: support?.message ?? 'Jeu ou Docker indisponible sur ce nœud. Vérifiez la configuration de l’agent.' });
   }
   const id = randomUUID().slice(0, 8);
   const jobId = randomUUID().slice(0, 8);
@@ -719,8 +772,8 @@ app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.cr
       if (capacityError || quotaError) throw httpError(409, capacityError || quotaError!);
       const selectedAllocations = steamGame
         ? pickSteamAllocations(draft.allocations, node.id, steamGame, parsed.data.allocationId, parsed.data.port)
-        : [sixm && !parsed.data.allocationId && !parsed.data.port
-          ? pickFreeAllocation(draft.allocations, node.id, undefined, 30122) ?? pickFreeAllocation(draft.allocations, node.id)
+        : [(sixm || fastermp) && !parsed.data.allocationId && !parsed.data.port
+          ? pickFreeAllocation(draft.allocations, node.id, undefined, fastermp ? 30120 : 30122) ?? pickFreeAllocation(draft.allocations, node.id)
           : pickFreeAllocation(draft.allocations, node.id, parsed.data.allocationId, parsed.data.port)].filter(Boolean) as Allocation[];
       const allocation = selectedAllocations[0];
       if (!allocation) {
@@ -733,9 +786,9 @@ app.post('/api/servers', { preHandler: [auth, requirePanelPermission('servers.cr
           const portAllocation = selectedAllocations.find((item) => item.port === allocation.port + definition.allocationOffset)!;
           return { name: definition.name, internalPort: definition.internalPort, hostPort: portAllocation.port, protocol: definition.protocol, allocationId: portAllocation.id };
         })
-        : [{ name: sixm ? 'SixM' : 'Minecraft', internalPort: sixm ? allocation.port : 25565, hostPort: allocation.port, protocol: 'tcp', allocationId: allocation.id }];
+        : [{ name: fastermp ? 'FasterMP' : sixm ? 'SixM' : 'Minecraft', internalPort: fastermp || sixm ? allocation.port : 25565, hostPort: allocation.port, protocol: fastermp ? 'udp' : 'tcp', allocationId: allocation.id }];
       const server: MinecraftServer = {
-        id, name: parsed.data.name, platform: parsed.data.platform, software: steamGame ? 'STEAMCMD' : parsed.data.software, version: sixm ? 'sixm.win' : steamGame ? 'latest' : parsed.data.version,
+        id, name: parsed.data.name, platform: parsed.data.platform, software: steamGame ? 'STEAMCMD' : parsed.data.software, version: fastermp ? 'p11.200' : sixm ? 'sixm.win' : steamGame ? 'latest' : parsed.data.version,
         memoryMb: parsed.data.memoryMb, cpuPercent: parsed.data.cpuPercent, diskMb: parsed.data.diskMb,
         port: allocation.port, ports, steam: steamGame ? { presetId: steamGame.id, gameName: steamGame.name, appId: steamGame.appId, startupCommand: steamGame.startupCommand } : undefined,
         nodeId: node.id, allocationId: allocation.id, ownerId: owner.id, domain,
@@ -830,7 +883,7 @@ app.post('/api/servers/:id/ports', { preHandler: auth }, async (request, reply) 
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
   const parsed = z.object({ internalPort: z.number().int().min(1).max(65535), protocol: z.enum(['tcp', 'udp']), hostPort: z.number().int().min(1024).max(65535).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Port invalide.' });
-  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
+  if (['sixm', 'fastermp'].includes(server.platform)) return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour ce jeu.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Les ports des serveurs SteamCMD sont définis par le preset du jeu.' });
   if (parsed.data.internalPort === 25565 && parsed.data.protocol === 'tcp') return reply.code(409).send({ error: 'Le port du jeu est déjà exposé.' });
   const wanted = [...server.ports.filter((port) => !(port.internalPort === 25565 && port.protocol === 'tcp')).map((port) => ({ internalPort: port.internalPort, protocol: port.protocol, hostPort: port.hostPort })), parsed.data];
@@ -1156,7 +1209,7 @@ app.put('/api/servers/:id/policies', { preHandler: auth }, async (request, reply
 
 app.post('/api/servers/:id/clone', { preHandler: auth }, async (request, reply) => {
   const source = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!source) return;
-  if (source.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
+  if (['sixm', 'fastermp'].includes(source.platform)) return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour ce jeu.' });
   if (source.platform === 'steamcmd') return reply.code(409).send({ error: 'Le clonage SteamCMD avec plusieurs ports sera ajouté dans une prochaine version.' });
   const parsed = z.object({ name: z.string().trim().min(2).max(40), nodeId: z.string().min(1), allocationId: z.string().optional(), port: z.number().int().min(1024).max(65535).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: parsed.error.issues[0]?.message });
@@ -1180,7 +1233,7 @@ app.post('/api/servers/:id/clone', { preHandler: auth }, async (request, reply) 
 
 app.post('/api/servers/:id/transfer', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
-  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
+  if (['sixm', 'fastermp'].includes(server.platform)) return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour ce jeu.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Le transfert SteamCMD avec plusieurs ports sera ajouté dans une prochaine version.' });
   const parsed = z.object({ nodeId: z.string().min(1), allocationId: z.string().optional(), port: z.number().int().min(1024).max(65535).optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Destination invalide.' });
@@ -1198,7 +1251,7 @@ app.post('/api/servers/:id/transfer', { preHandler: auth }, async (request, repl
 
 app.post('/api/servers/:id/upgrade', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'settings.manage'); if (!server) return;
-  if (server.platform === 'sixm') return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour SixM.' });
+  if (['sixm', 'fastermp'].includes(server.platform)) return reply.code(409).send({ error: 'Cette opération n’est pas disponible pour ce jeu.' });
   if (server.platform === 'steamcmd') return reply.code(409).send({ error: 'Les mises à jour SteamCMD sont appliquées automatiquement au démarrage.' });
   if (server.software === 'CUSTOM') return reply.code(409).send({ error: 'Un serveur à jar personnalisé ne peut pas être mis à niveau automatiquement.' });
   const parsed = z.object({ software: z.enum(['PAPER', 'VANILLA', 'PURPUR', 'FABRIC', 'FORGE', 'NEOFORGE']), version: z.string().trim().min(1).max(30) }).safeParse(request.body);
@@ -1710,12 +1763,12 @@ async function executePanelJob(id: string): Promise<Record<string, unknown>> {
     const pack = modpackInput ? await resolveCurseForgeModpack(server, modpackInput.projectId, modpackInput.slug, server.version.toUpperCase() === 'LATEST' ? undefined : server.version) : undefined;
     if (pack && pack.minecraftVersion !== server.version) await store.update((draft) => { const item = draft.servers.find((entry) => entry.id === server.id); if (item) item.version = pack.minecraftVersion; });
     const current = await new NodeClient(node).state(server).catch(() => ({ status: 'missing' as const }));
-    await updateJob(id, 45, pack ? `Installation du server pack ${pack.filename}` : server.platform === 'steamcmd' ? `Installation SteamCMD de ${server.steam?.gameName ?? 'ce jeu'}` : server.platform === 'sixm' ? 'Préparation du conteneur SixM' : 'Création du conteneur Minecraft');
+    await updateJob(id, 45, pack ? `Installation du server pack ${pack.filename}` : server.platform === 'steamcmd' ? `Installation SteamCMD de ${server.steam?.gameName ?? 'ce jeu'}` : server.platform === 'fastermp' ? 'Préparation du conteneur FasterMP' : server.platform === 'sixm' ? 'Préparation du conteneur SixM' : 'Création du conteneur Minecraft');
     const latest = findServer(server.id)!;
     const profile = ['balanced', 'low-load'].includes(String(job.payload.optimizationProfile)) ? job.payload.optimizationProfile as OptimizationProfile : 'manual';
     if (current.status === 'missing') await new NodeClient(node).create(latest, pack, latest.platform === 'minecraft' ? minecraftOptimization(latest, profile) : undefined);
     await new NodeClient(node).updateCrashPolicy(server, server.crashPolicy);
-    await updateJob(id, 90, server.platform === 'minecraft' ? 'Synchronisation de la passerelle' : server.platform === 'sixm' ? 'Finalisation du serveur SixM' : 'Finalisation du serveur SteamCMD');
+    await updateJob(id, 90, server.platform === 'minecraft' ? 'Synchronisation de la passerelle' : server.platform === 'fastermp' ? 'Finalisation du serveur FasterMP' : server.platform === 'sixm' ? 'Finalisation du serveur SixM' : 'Finalisation du serveur SteamCMD');
     if (server.platform === 'minecraft') await gateway.sync(store.snapshot);
     await recordAudit(job.userId, 'server.create', 'server', server.id, { nodeId: node.id, jobId: job.id, platform: server.platform, steamAppId: server.steam?.appId, serverPack: pack?.filename });
     return { serverId: server.id, platform: server.platform, steamAppId: server.steam?.appId, serverPack: pack?.filename };

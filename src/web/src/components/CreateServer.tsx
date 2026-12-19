@@ -2,10 +2,10 @@ import { FormEvent, KeyboardEvent, useEffect, useMemo, useState } from 'react';
 import { api, type CurseForgeProject, type GatewayStatus, type NetworkAllocation, type NodeRecord, type Server, type ServerTemplate, type SteamGamePreset } from '../api';
 
 type Platform = Server['platform'];
-type MinecraftSoftware = Exclude<Server['software'], 'STEAMCMD' | 'SIXM'>;
+type MinecraftSoftware = Exclude<Server['software'], 'STEAMCMD' | 'SIXM' | 'FASTERMP'>;
 const moddedSoftware: MinecraftSoftware[] = ['FABRIC', 'FORGE', 'NEOFORGE'];
 
-export function CreateServer({ gateway, servers, nodes, users, busy, submitError, onClose, onSubmit }: { gateway: GatewayStatus; servers: Server[]; nodes: NodeRecord[]; users: Array<{ id: string; username: string; email?: string }>; busy: boolean; submitError?: string; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+export function CreateServer({ onImported, gateway, servers, nodes, users, busy, submitError, onClose, onSubmit }: { onImported?: (server: Server) => void; gateway: GatewayStatus; servers: Server[]; nodes: NodeRecord[]; users: Array<{ id: string; username: string; email?: string }>; busy: boolean; submitError?: string; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
   const gatewayReady = gateway.enabled && gateway.configured && Boolean(gateway.baseDomain);
   const [platform, setPlatform] = useState<Platform>('minecraft');
   const [name, setName] = useState('');
@@ -66,7 +66,7 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
 
   useEffect(() => {
     if (!compatibleAllocations.some((item) => item.id === allocationId)) {
-      const preferred = platform === 'sixm' ? compatibleAllocations.find((item) => item.port === 30122) : undefined;
+      const preferred = platform === 'sixm' || platform === 'fastermp' ? compatibleAllocations.find((item) => item.port === (platform === 'fastermp' ? 30120 : 30122)) : undefined;
       setAllocationId(preferred?.id ?? compatibleAllocations[0]?.id ?? '');
     }
     if (!allocationsLoading && allocations.length && !compatibleAllocations.length) {
@@ -81,7 +81,7 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
   }
   function changePlatform(value: Platform) {
     setPlatform(value); setAllocationId(''); resetCatalog();
-    if (value === 'sixm') {
+    if (value === 'sixm' || value === 'fastermp') {
       setPublishDomain(false); setWithModpack(false);
       setMemoryMb(2048); setCpuPercent(200); setDiskMb(5120);
     } else if (value === 'steamcmd') {
@@ -120,7 +120,7 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
   }
   function applyTemplate(id: string) {
     const template = templates.find((item) => item.id === id);
-    if (!template || template.software === 'STEAMCMD' || template.software === 'SIXM') return;
+    if (!template || template.software === 'STEAMCMD' || template.software === 'SIXM' || template.software === 'FASTERMP') return;
     setPlatform('minecraft'); setSoftware(template.software); setVersion(template.version);
     setMemoryMb(template.memoryMb); setCpuPercent(template.cpuPercent); setDiskMb(template.diskMb);
     setWithModpack(false); resetCatalog();
@@ -151,13 +151,13 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
     if (platform === 'minecraft' && withModpack && !selected) { event.preventDefault(); setCatalogError('Choisissez un modpack avant de créer le serveur.'); return; }
     if (platform === 'minecraft' && publishDomain && !subdomain) { event.preventDefault(); setCatalogError('Choisissez un sous-domaine pour l’adresse de connexion.'); return; }
     if (platform === 'steamcmd' && !steamGame) { event.preventDefault(); setAllocationError('Choisissez un jeu SteamCMD.'); return; }
-    if (sixmUnavailable) { event.preventDefault(); return; }
+    if (gameUnavailable) { event.preventDefault(); return; }
     if (!allocationId) { event.preventDefault(); setAllocationError('Choisissez une allocation réseau compatible avant de créer le serveur.'); return; }
     onSubmit(event);
   }
 
   const selectedNode = nodes.find((node) => node.id === nodeId);
-  const sixmUnavailable = platform === 'sixm' && !selectedNode?.health?.sixm?.ready;
+  const gameUnavailable = (platform === 'sixm' || platform === 'fastermp') && !selectedNode?.health?.[platform]?.ready;
   const nodeMemoryMb = selectedNode?.maxMemoryMb ?? (selectedNode?.health ? Math.floor(selectedNode.health.memory.total / 1024 / 1024) : 0);
   const allocatedMemoryMb = servers.filter((server) => server.nodeId === nodeId).reduce((total, server) => total + server.memoryMb, 0);
   const exceedsNodeCapacity = Boolean(nodeMemoryMb && allocatedMemoryMb + memoryMb > nodeMemoryMb);
@@ -177,12 +177,13 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
       <div className="platform-picker">
         <button type="button" className={platform === 'minecraft' ? 'active' : ''} onClick={() => changePlatform('minecraft')}><span>▧</span><strong>Minecraft</strong><small>Vanilla, Paper, Fabric, Forge et modpacks</small></button>
         <button type="button" className={platform === 'steamcmd' ? 'active' : ''} onClick={() => changePlatform('steamcmd')}><span>◉</span><strong>SteamCMD</strong><small>Installation automatique de serveurs dédiés Steam</small></button>
-        <button type="button" className={platform === 'sixm' ? 'active' : ''} onClick={() => changePlatform('sixm')}><span>VI</span><strong>SixM</strong><small>GTA VI · Serveur dédié Linux</small></button>
+        <button type="button" className={platform === 'fastermp' ? 'active' : ''} onClick={() => changePlatform('fastermp')}><span>F</span><strong>FasterMP</strong><small>Ancien SixM · UDP 30120</small></button>
+        <button type="button" className={platform === 'sixm' ? 'active' : ''} onClick={() => changePlatform('sixm')}><span>VI</span><strong>SixM</strong><small>sixm.win · TCP 30122</small></button>
       </div>
       <input type="hidden" name="platform" value={platform}/>
       <input type="hidden" name="optimizationProfile" value={platform === 'minecraft' && software !== 'CUSTOM' ? optimizationProfile : 'manual'}/>
 
-      {platform === 'minecraft' && templates.length > 0 && <label>Modèle de configuration<select defaultValue="" onChange={(event) => applyTemplate(event.target.value)}><option value="">Configuration personnalisée</option>{templates.filter((template) => template.software !== 'STEAMCMD' && template.software !== 'SIXM').map((template) => <option key={template.id} value={template.id}>{template.name} — {template.software} {template.version}</option>)}</select><small>Préremplit le logiciel, la version et les ressources.</small></label>}
+      {platform === 'minecraft' && templates.length > 0 && <label>Modèle de configuration<select defaultValue="" onChange={(event) => applyTemplate(event.target.value)}><option value="">Configuration personnalisée</option>{templates.filter((template) => template.software !== 'STEAMCMD' && template.software !== 'SIXM' && template.software !== 'FASTERMP').map((template) => <option key={template.id} value={template.id}>{template.name} — {template.software} {template.version}</option>)}</select><small>Préremplit le logiciel, la version et les ressources.</small></label>}
       <div className="form-row">
         <label>Nom du serveur<input name="name" required minLength={2} maxLength={40} placeholder={platform !== 'minecraft' ? 'Serveur communautaire' : 'Survie entre amis'} value={name} onChange={(event) => changeName(event.target.value)} autoFocus /></label>
         <label>Nœud Linux<select name="nodeId" value={nodeId} onChange={(event) => setNodeId(event.target.value)} required>{nodes.map((node) => <option key={node.id} value={node.id} disabled={!node.online || node.maintenance}>{node.name} — {node.location}{!node.online ? ' (hors ligne)' : node.maintenance ? ' (maintenance)' : ''}</option>)}</select></label>
@@ -202,12 +203,20 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
             : <label>Version Minecraft<input name="version" value={version} onChange={(event) => changeVersion(event.target.value)} required /></label>}
         </div>
         <label className="modpack-toggle"><input type="checkbox" checked={withModpack} disabled={software === 'CUSTOM'} onChange={(event) => toggleModpack(event.target.checked)} /><span><strong>Installer directement un modpack CurseForge</strong><small>Padock téléchargera et appliquera le server pack officiel fourni par l’auteur.</small></span></label>
+      </> : platform === 'fastermp' ? <>
+        <input type="hidden" name="software" value="FASTERMP"/><input type="hidden" name="version" value="p11.200"/>
+        <section className="steam-game-picker">
+          <strong>FasterMP · p11.200 · Mode amis</strong>
+          <p className="hint">Utilise un port UDP, de préférence 30120. Le serveur ne figure pas dans l’annuaire public. Le client sixm.win n’est pas compatible.</p>
+          {gameUnavailable ? <div className="modpack-warning" role="alert">FasterMP nécessite un agent Padock à jour sous Linux x86-64.</div>
+            : onImported && <FastermpImports key={nodeId} nodeId={nodeId} onImported={onImported} />}
+        </section>
       </> : platform === 'sixm' ? <>
         <input type="hidden" name="software" value="SIXM"/><input type="hidden" name="version" value="sixm.win"/>
         <section className="steam-game-picker">
           <strong>SixM · sixm.win</strong>
           <p className="hint">Une allocation TCP par serveur. Le port 30122 est proposé en priorité. Le premier démarrage télécharge la version Linux de sixm.win et crée une nouvelle identité TLS. Les sauvegardes FasterMP ne sont pas compatibles.</p>
-          {sixmUnavailable && <div className="modpack-warning" role="alert">{selectedNode?.health?.sixm?.message ?? 'Mettez à jour l’agent Padock sur ce nœud pour activer SixM.'}</div>}
+          {gameUnavailable && <div className="modpack-warning" role="alert">{selectedNode?.health?.sixm?.message ?? 'Mettez à jour l’agent Padock sur ce nœud pour activer SixM.'}</div>}
         </section>
       </> : <>
         <input type="hidden" name="software" value="STEAMCMD"/><input type="hidden" name="version" value="latest"/><input type="hidden" name="steamGameId" value={steamGameId}/>
@@ -255,10 +264,41 @@ export function CreateServer({ gateway, servers, nodes, users, busy, submitError
       {steamResourceWarning && <div className="resource-recommendation warning"><div><strong>Ressources inférieures au profil {steamGame.name}</strong><span>{formatMegabytes(steamGame.recommendedMemoryMb)} RAM · {steamGame.recommendedCpuPercent} % CPU · {formatMegabytes(steamGame.recommendedDiskMb)} disque. Ce profil est un point de départ, pas une garantie de performances.</span></div><button type="button" className="secondary compact" onClick={() => applySteamRecommendation(steamGame)}>Appliquer</button></div>}
       {!selectedNode?.online && <div className="modpack-warning" role="alert">Choisissez un nœud en ligne avant de créer le serveur.</div>}
       <p className="hint">Les installations sont mises en file : une opération lourde par nœud pour limiter les pics de charge. Prévoyez de la mémoire libre pour Linux, Docker et Padock dans les limites du nœud.</p>
-      <p className="hint">{busy ? 'Ajout dans la file d’opérations…' : platform === 'steamcmd' ? 'SteamCMD téléchargera et vérifiera les fichiers du serveur en arrière-plan. Le premier démarrage appliquera aussi les mises à jour disponibles.' : platform === 'sixm' ? 'Suivez l’installation dans Opérations, puis démarrez le serveur depuis la console.' : software === 'CUSTOM' ? 'Le serveur est créé sans jar. Importez ensuite vos fichiers puis choisissez le jar dans le gestionnaire de fichiers.' : withModpack ? 'Le server pack sera installé en arrière-plan. Vous pourrez suivre sa progression dans Opérations.' : 'La création continuera en arrière-plan même si vous fermez la page.'}</p>
-      <div className="modal-actions"><button type="button" className="secondary" onClick={onClose} disabled={busy}>Annuler</button><button className="primary" disabled={busy || sixmUnavailable || !selectedNode?.online || selectedNode.maintenance || exceedsConfiguredCapacity || !allocationId || (platform === 'minecraft' && withModpack && !selected) || (platform === 'steamcmd' && !steamGame)}>{busy ? 'Préparation…' : platform === 'steamcmd' ? `Installer ${steamGame?.name ?? 'le jeu'}` : platform === 'sixm' ? 'Créer le serveur SixM' : withModpack ? 'Créer avec ce modpack' : 'Créer le serveur'}</button></div>
+      <p className="hint">{busy ? 'Ajout dans la file d’opérations…' : platform === 'steamcmd' ? 'SteamCMD téléchargera et vérifiera les fichiers du serveur en arrière-plan. Le premier démarrage appliquera aussi les mises à jour disponibles.' : platform === 'sixm' || platform === 'fastermp' ? 'Suivez l’installation dans Opérations, puis démarrez le serveur depuis la console.' : software === 'CUSTOM' ? 'Le serveur est créé sans jar. Importez ensuite vos fichiers puis choisissez le jar dans le gestionnaire de fichiers.' : withModpack ? 'Le server pack sera installé en arrière-plan. Vous pourrez suivre sa progression dans Opérations.' : 'La création continuera en arrière-plan même si vous fermez la page.'}</p>
+      <div className="modal-actions"><button type="button" className="secondary" onClick={onClose} disabled={busy}>Annuler</button><button className="primary" disabled={busy || gameUnavailable || !selectedNode?.online || selectedNode.maintenance || exceedsConfiguredCapacity || !allocationId || (platform === 'minecraft' && withModpack && !selected) || (platform === 'steamcmd' && !steamGame)}>{busy ? 'Préparation…' : platform === 'steamcmd' ? `Installer ${steamGame?.name ?? 'le jeu'}` : platform === 'fastermp' ? 'Créer le serveur FasterMP' : platform === 'sixm' ? 'Créer le serveur SixM' : withModpack ? 'Créer avec ce modpack' : 'Créer le serveur'}</button></div>
     </form>
   </div>;
+}
+
+function FastermpImports({ nodeId, onImported }: { nodeId: string; onImported: (server: Server) => void }) {
+  type Candidate = Pick<Server, 'id' | 'name' | 'port' | 'memoryMb' | 'cpuPercent' | 'diskMb'>;
+  const [items, setItems] = useState<Candidate[]>();
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const endpoint = `/api/nodes/${nodeId}/fastermp`;
+  useEffect(() => {
+    let active = true;
+    void api<Candidate[]>(endpoint).then((list) => { if (active) setItems(list); })
+      .catch((err) => { if (active) setError(err.message); });
+    return () => { active = false; };
+  }, [endpoint]);
+
+  async function attach(item: Candidate) {
+    if (pending) return;
+    setPending(true);
+    try { onImported(await api<Server>(endpoint + '/' + item.id, { method: 'POST' })); }
+    catch (err) { setError((err as Error).message); setPending(false); }
+  }
+  return <>
+    {error && <div className="alert" role="alert">{error}</div>}
+    {!items && !error && <p className="hint">Recherche de serveurs existants…</p>}
+    {items?.map((item) => <div key={item.id} className="resource-recommendation">
+      <div><strong>{item.name} · UDP {item.port}</strong>
+        <span>Instance existante · {formatMegabytes(item.memoryMb)} RAM · {item.cpuPercent} % CPU · {formatMegabytes(item.diskMb)} disque</span>
+        <p>Rattacher à mon compte administrateur avec ses données et son port actuels, sans utiliser le formulaire de création.</p></div>
+      <button type="button" className="primary" disabled={pending} onClick={() => void attach(item)}>Rattacher {item.name}</button>
+    </div>)}
+  </>;
 }
 
 function steamBaseAllocations(allocations: NetworkAllocation[], game: SteamGamePreset) {

@@ -4,6 +4,7 @@ import type { MinecraftServer, NodeRecord, ServerPlatform, ServerPort, ServerSof
 
 export interface NodeHealth {
   sixm?: { ready: boolean; message?: string };
+  fastermp?: { ready: boolean; message?: string };
   ok: boolean;
   docker: boolean;
   hostname: string;
@@ -54,6 +55,10 @@ export interface RemoteServerPack {
 export class NodeClient {
   constructor(private node: NodeRecord) {}
 
+  fastermpImports() {
+    return this.request<Array<{ id: string; name: string; port: number; memoryMb: number; cpuPercent: number; diskMb: number }>>('/v1/fastermp/imports');
+  }
+
   health() {
     return this.request<NodeHealth>('/v1/health');
   }
@@ -81,7 +86,7 @@ export class NodeClient {
     return this.state(server).then((result) => result.status);
   }
 
-  state(server: MinecraftServer) { return this.request<RemoteServerState>(`/v1/servers/${server.id}/status`); }
+  state(server: Pick<MinecraftServer, 'id'>) { return this.request<RemoteServerState>(`/v1/servers/${server.id}/status`); }
   async states(servers: MinecraftServer[]) {
     if (!servers.length) return Promise.resolve({} as Record<string, RemoteServerState>);
     try { return await this.request<Record<string, RemoteServerState>>('/v1/servers/statuses', { method: 'POST', body: JSON.stringify({ ids: servers.map((server) => server.id) }) }); }

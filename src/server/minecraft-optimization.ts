@@ -6,7 +6,7 @@ export interface OptimizationSettings {
 }
 
 export function minecraftOptimization(server: { software: string; version: string; memoryMb: number; cpuPercent: number }, profile: OptimizationProfile): OptimizationSettings {
-  if (profile === 'manual' || server.software === 'CUSTOM' || server.software === 'STEAMCMD' || server.software === 'SIXM') return { profile: 'manual' };
+  if (profile === 'manual' || server.software === 'CUSTOM' || server.software === 'STEAMCMD' || server.software === 'SIXM' || server.software === 'FASTERMP') return { profile: 'manual' };
   const modded = ['FABRIC', 'FORGE', 'NEOFORGE'].includes(server.software);
   const constrained = server.memoryMb < (modded ? 6144 : 4096) || server.cpuPercent < 200;
   const viewDistance = profile === 'low-load' ? 5 : constrained || modded ? 6 : 8;

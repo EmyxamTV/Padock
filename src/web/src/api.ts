@@ -1,8 +1,8 @@
 export interface Server {
   id: string;
   name: string;
-  platform: 'minecraft' | 'steamcmd' | 'sixm';
-  software: 'PAPER' | 'VANILLA' | 'PURPUR' | 'FABRIC' | 'FORGE' | 'NEOFORGE' | 'CUSTOM' | 'STEAMCMD' | 'SIXM';
+  platform: 'minecraft' | 'steamcmd' | 'sixm' | 'fastermp';
+  software: 'PAPER' | 'VANILLA' | 'PURPUR' | 'FABRIC' | 'FORGE' | 'NEOFORGE' | 'CUSTOM' | 'STEAMCMD' | 'SIXM' | 'FASTERMP';
   version: string;
   memoryMb: number;
   cpuPercent: number;
@@ -69,6 +69,7 @@ export interface NodeRecord {
   capacity?: { memoryMb: number; diskMb: number; maxMemoryMb?: number; maxDiskMb?: number; serverCount: number };
   health?: {
     sixm?: { ready: boolean; message?: string };
+    fastermp?: { ready: boolean; message?: string };
     hostname: string;
     version: string;
     memory: { total: number; free: number };

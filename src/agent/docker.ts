@@ -30,7 +30,7 @@ interface DockerServerInput {
   optimization?: { profile: 'manual' | 'balanced' | 'low-load'; viewDistance?: number; simulationDistance?: number };
   id: string;
   name: string;
-  platform: 'minecraft' | 'steamcmd' | 'sixm';
+  platform: 'minecraft' | 'steamcmd' | 'sixm' | 'fastermp';
   software: string;
   version: string;
   memoryMb: number;
@@ -88,7 +88,7 @@ export class NodeDocker {
   async create(input: DockerServerInput, serverPack?: { relativePath: string; projectId: number; fileId: number; filename: string }) {
     const serverDir = path.join(this.dataDir, input.id);
     await mkdir(serverDir, { recursive: true });
-    if (input.platform === 'sixm') return this.createSixmServer(input, serverDir);
+    if (input.platform === 'sixm' || input.platform === 'fastermp') return this.createStandaloneServer(input, serverDir);
     if (input.platform === 'steamcmd') return await this.createSteamServer(input, serverDir);
     const genericPack = serverPack ? containerPackPath(serverPack.relativePath) : undefined;
     await this.ensureImage(IMAGE);
@@ -135,11 +135,39 @@ export class NodeDocker {
     return container.id;
   }
 
-  private async createSixmServer(input: DockerServerInput, serverDir: string) {
-    const runtime = sixmRuntime(input);
+  async fastermpImports() {
+    const containers = await this.docker.listContainers({ all: true, filters: {
+      label: ['padock.managed=true', 'padock.platform=fastermp', 'padock.fastermp-import=p11.200'],
+    } });
+    const candidates = [];
+    for (const item of containers) {
+      const id = item.Labels['padock.server-id'];
+      if (item.Labels['padock.managed'] !== 'true' || item.Labels['padock.platform'] !== 'fastermp'
+        || item.Labels['padock.fastermp-import'] !== 'p11.200' || !id || !/^[a-f0-9]{8}$/.test(id) || !item.Names.includes('/' + this.containerName(id))) continue;
+      const info = await this.docker.getContainer(item.Id).inspect();
+      const hostDir = path.join(padockEnv('HOST_SERVERS_DIR') || this.dataDir, id);
+      const bindings = Object.entries((info.HostConfig.PortBindings ?? {}) as Record<string, Array<{ HostPort?: string }> | null>);
+      const port = Number(bindings[0]?.[0].split('/')[0]);
+      if (bindings.length !== 1 || bindings[0]?.[0] !== `${port}/udp`
+        || bindings[0][1]?.length !== 1 || bindings[0][1][0]?.HostPort !== String(port)
+        || info.HostConfig.Binds?.length !== 1 || info.HostConfig.Binds[0] !== hostDir + ':/data'
+        || info.Config.User !== '1000:1000' || info.HostConfig.Privileged
+        || info.Config.Image !== FASTERMP_IMAGE || !info.Config.Cmd?.includes('/data/sixm-server')) continue;
+      const dir = path.join(this.dataDir, id);
+      if (!(await lstat(dir).catch(() => null))?.isDirectory()
+        || !(await lstat(path.join(dir, 'sixm-server')).catch(() => null))?.isFile()) continue;
+      candidates.push({ id, name: item.Labels['padock.server-name'], port,
+        memoryMb: (info.HostConfig.Memory ?? 0) / 1024 ** 2, cpuPercent: (info.HostConfig.NanoCpus ?? 0) / 10_000_000,
+        diskMb: Number(item.Labels['padock.disk-mb']) });
+    }
+    return candidates;
+  }
+
+  private async createStandaloneServer(input: DockerServerInput, serverDir: string) {
+    const runtime = standaloneRuntime(input);
     await this.ensureImage(runtime.Image);
     const directory = await lstat(serverDir);
-    if (!directory.isDirectory()) throw new Error('Dossier SixM invalide.');
+    if (!directory.isDirectory()) throw new Error('Dossier du serveur invalide.');
     if (process.getuid?.() === 0) await chown(serverDir, 1000, 1000);
     const key = `${input.port}/${input.ports[0]!.protocol}`;
     const hostDir = path.join(padockEnv('HOST_SERVERS_DIR') || this.dataDir, input.id);
@@ -147,7 +175,7 @@ export class NodeDocker {
       ...runtime, name: this.containerName(input.id), WorkingDir: '/data',
       User: '1000:1000', OpenStdin: true, StdinOnce: false, Tty: true, StopSignal: 'SIGINT',
       Labels: {
-        'padock.managed': 'true', 'padock.platform': 'sixm', 'padock.server-id': input.id,
+        'padock.managed': 'true', 'padock.platform': input.platform, 'padock.server-id': input.id,
         'padock.server-name': input.name, 'padock.memory-mb': String(input.memoryMb),
         'padock.disk-mb': String(input.diskMb), 'padock.cpu-percent': String(input.cpuPercent),
       },
@@ -457,10 +485,10 @@ export class NodeDocker {
       return;
     }
 
-    if (input.platform === 'sixm') {
+    if (input.platform === 'sixm' || input.platform === 'fastermp') {
       const currentContainer = await this.container(input.id);
       const info = await currentContainer.inspect();
-      await this.ensureImage(sixmRuntime(input).Image);
+      await this.ensureImage(standaloneRuntime(input).Image);
       await currentContainer.remove({ force: true });
       try { await this.create(input); }
       catch (error) {
@@ -654,7 +682,7 @@ export class NodeDocker {
       name: info.Name.replace(/^\//, ''),
       Image: info.Config.Image,
       User: info.Config.User,
-      StopSignal: containerPlatform(labels) === 'sixm' ? 'SIGINT' : undefined,
+      StopSignal: ['sixm', 'fastermp'].includes(containerPlatform(labels)) ? 'SIGINT' : undefined,
       Env: env,
       Labels: labels,
       ExposedPorts: info.Config.ExposedPorts,
@@ -704,9 +732,24 @@ async function downloadAsset(url: string) {
   return Buffer.from(await response.arrayBuffer());
 }
 
+const FASTERMP_IMAGE = 'ghcr.io/traidy2222/fastermp-server:p11.200';
+
+function standaloneRuntime(input: DockerServerInput) {
+  if (input.platform !== 'fastermp') return sixmRuntime(input);
+  const flags = ['--who', 'friends', '--bind', '0.0.0.0:' + input.port, '--no-open-port', '--name', input.name];
+  // An imported installation must keep its own executable even after a repair.
+  // New instances use the packaged entrypoint, which seeds the stock resources.
+  return {
+    Image: FASTERMP_IMAGE, Env: ['HOME=/data'],
+    ...(input.version === 'p11.200-local'
+      ? { Entrypoint: ['/usr/bin/tini'], Cmd: ['--', '/data/sixm-server', ...flags] }
+      : { Cmd: flags }),
+  };
+}
+
 function containerPlatform(labels: Record<string, string>) {
   const platform = readLabel(labels, 'platform');
-  return platform === 'steamcmd' || platform === 'sixm' ? platform : 'minecraft';
+  return platform === 'steamcmd' || platform === 'sixm' || platform === 'fastermp' ? platform : 'minecraft';
 }
 
 function boundedLogs() {

@@ -23,8 +23,13 @@ const agent = createServer(async (request, response) => {
     response.writeHead(401).end(JSON.stringify({ error: 'unauthorized' }));
     return;
   }
+  if (request.url === '/v1/fastermp/imports') {
+    createdServerIds.add('deadbeef');
+    response.end(JSON.stringify([{ id: 'deadbeef', name: 'Faster Test', port: 31212, cpuPercent: 200, memoryMb: 2048, diskMb: 5120 }]));
+    return;
+  }
   if (request.url === '/v1/health') {
-    response.end(JSON.stringify({ ok: true, docker: true, sixm: { ready: true }, hostname: 'steam-node', version: 'test', memory: { total: 32 * 1024 ** 3, free: 24 * 1024 ** 3 }, cpu: { cores: 8, load: [0, 0, 0] } }));
+    response.end(JSON.stringify({ ok: true, docker: true, sixm: { ready: true }, fastermp: { ready: true }, hostname: 'steam-node', version: 'test', memory: { total: 32 * 1024 ** 3, free: 24 * 1024 ** 3 }, cpu: { cores: 8, load: [0, 0, 0] } }));
     return;
   }
   if (request.method === 'POST' && request.url === '/v1/servers') {
@@ -49,6 +54,7 @@ try {
   await new Promise((resolve) => agent.listen(agentPort, '127.0.0.1', resolve));
   const allocations = Array.from({ length: 5 }, (_, index) => ({ id: `alloc00${index}`, nodeId: 'local001', ip: '0.0.0.0', port: 30000 + index }));
   allocations.push({ id: 'ade01234', nodeId: 'local001', ip: '0.0.0.0', port: 30122 });
+  allocations.push({ id: 'ade01235', nodeId: 'local001', ip: '0.0.0.0', port: 30120 });
   await writeFile(path.join(root, 'panel.json'), JSON.stringify({
     users: [{ id: 'a11d0001', username: 'admin', email: 'admin@padock.local', role: 'admin', permissions: [], passwordHash: scryptSync(password, salt, 64).toString('hex'), salt, createdAt: new Date().toISOString() }],
     roles: [],
@@ -177,6 +183,26 @@ try {
   assert.equal(createdServer.steam, undefined);
   assert.equal((await call('/api/servers', { method: 'POST', cookie, body: { ...sixm, port: 30122 } })).status, 409);
   console.log('SixM API: platform validation, port selection and agent payload passed.');
+  const faster = { ...sixm, platform: 'fastermp', software: 'FASTERMP', version: 'p11.200-local' };
+  const made = await call('/api/servers', { method: 'POST', cookie, body: faster });
+  assert.equal(made.status, 202);
+  await waitFor(async () => createdServer?.id === made.body.id, 5000);
+  assert.equal(createdServer.version, 'p11.200');
+  assert.deepEqual(createdServer.ports, [{ name: 'FasterMP', internalPort: 30120, hostPort: 30120, protocol: 'udp', allocationId: 'ade01235' }]);
+  const endpoint = '/api/nodes/local001/fastermp';
+  assert.equal((await call(endpoint, { cookie })).body.length, 1);
+  const attach = () => call(endpoint + '/deadbeef', { method: 'POST', cookie, body: {} });
+  const result = await attach();
+  assert.equal(result.status, 201);
+  assert.equal(result.body.version, 'p11.200-local');
+  assert.equal(result.body.id, 'deadbeef');
+  assert.equal(result.body.ports[0].protocol, 'udp');
+  assert.equal(result.body.ownerId, 'a11d0001');
+  assert.equal((await call(endpoint, { cookie })).body.length, 0);
+  assert.equal((await attach()).status, 409);
+  assert.equal((await call('/api/servers', { method: 'POST', cookie, body: { ...faster, port: 31212 } })).status, 409);
+  assert.equal(createdServer.id, made.body.id);
+  console.log('FasterMP: UDP creation, import without recreation and duplicate protection passed.');
   console.log('SteamCMD smoke test passed: catalog, multi-port allocation and agent payload work.');
 } finally {
   if (child && !child.killed) child.kill();
