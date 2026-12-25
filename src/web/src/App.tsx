@@ -130,6 +130,7 @@ export function App() {
     event.preventDefault(); if (creatingServer) return; setCreatingServer(true); setCreateError(''); const form = new FormData(event.currentTarget);
     try {
       const modpackProjectId = Number(form.get('modpackProjectId'));
+      const mainFileId = Number(form.get('modpackMainFileId')) || undefined;
       const modpackSlug = String(form.get('modpackSlug') ?? '');
       const subdomain = String(form.get('subdomain') ?? '').trim();
       const server = await api<Server>('/api/servers', { method: 'POST', body: JSON.stringify({
@@ -137,7 +138,7 @@ export function App() {
         memoryMb: Number(form.get('memoryMb')), cpuPercent: Number(form.get('cpuPercent')), diskMb: Number(form.get('diskMb')),
         allocationId: form.get('allocationId'), subdomain: subdomain || undefined,
         optimizationProfile: form.get('optimizationProfile') || 'manual',
-        modpack: modpackProjectId > 0 && modpackSlug ? { projectId: modpackProjectId, slug: modpackSlug } : undefined,
+        modpack: modpackProjectId > 0 && modpackSlug ? { projectId: modpackProjectId, slug: modpackSlug, mainFileId } : undefined,
       }) });
       setServers((current) => [...current, server]); setCreating(false); setCreateError(''); setSelectedId(server.id);
     } catch (err) { setCreateError((err as Error).message); }

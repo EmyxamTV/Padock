@@ -150,7 +150,7 @@ export function ServerDetail({ server, gateway, nodes, users, onChanged, onDelet
     {tab === 'monitoring' && <MonitoringPanel server={server} />}
     {tab === 'settings' && canSettings && server.platform === 'minecraft' && <OptimizationPanel server={server} onApplied={() => setOptimizationRevision((value) => value + 1)} />}
     {tab === 'files' && <FilesPanel server={server} />}
-    {tab === 'content' && canContent && supportsContent && <ContentPanel server={server} />}
+    {tab === 'content' && canContent && supportsContent && <ContentPanel key={`${server.id}:${server.software}:${server.version}`} server={server} />}
     {tab === 'settings' && canSettings && <div className="settings-stack"><ServerManagementPanel server={server} gateway={gateway} onChanged={onChanged} />{server.platform === 'steamcmd' && <SteamRuntimePanel server={server} />}{server.platform === 'fastermp' && <section className="content-panel"><h2>FasterMP · UDP {server.port}</h2><p className="hint">Mode amis, hors annuaire. Dans la console du jeu (F9), tapez <code>connect {server.address ?? 'IP:' + server.port}</code>. Le port et le mode de découverte sont imposés au lancement. Les autres paramètres sont dans server.toml.</p></section>}{server.platform === 'sixm' && <section className="content-panel"><h2>SixM · TCP {server.port}</h2><p className="hint">Au premier démarrage, relevez l’empreinte TLS publique dans la console ou dans sixm-data/JOIN.txt. Dans le lanceur, utilisez Direct connect avec l’adresse, le port et cette empreinte.</p></section>}<PoliciesPanel server={server} onChanged={onChanged} />{server.platform === 'minecraft' && <LifecyclePanel server={server} nodes={nodes} onChanged={onChanged} />}<ResourcesPanel server={server} onChanged={onChanged} />{server.platform === 'minecraft' && <PortsPanel server={server} onChanged={onChanged} />}{server.platform === 'minecraft' && <PropertiesPanel key={`${server.id}-${optimizationRevision}`} server={server} />}</div>}
     {tab === 'backups' && <BackupsPanel server={server} />}
     {tab === 'schedules' && <SchedulesPanel server={server} />}
@@ -260,32 +260,42 @@ type ContentKind = 'plugin' | 'mod' | 'modpack';
 function ContentPanel({ server }: { server: Server }) {
   const kinds: ContentKind[] = server.software === 'PAPER' || server.software === 'PURPUR' ? ['plugin'] : ['mod', 'modpack'];
   const [kind, setKind] = useState<ContentKind>(kinds[0]); const [query, setQuery] = useState(''); const [projects, setProjects] = useState<CurseForgeProject[]>([]); const [installed, setInstalled] = useState<FileEntry[]>([]); const [minecraftVersion, setMinecraftVersion] = useState(''); const [configured, setConfigured] = useState(true); const [busy, setBusy] = useState(''); const [loading, setLoading] = useState(false); const [error, setError] = useState(''); const [message, setMessage] = useState('');
+  const pendingSearch = useRef<AbortController | null>(null);
   const load = useCallback(async (search = '') => {
-    setLoading(true); setError('');
+    pendingSearch.current?.abort();
+    const request = new AbortController();
+    pendingSearch.current = request;
+    setLoading(true); setError(''); setProjects([]); setConfigured(true);
     try {
-      const installedKind = kind === 'plugin' ? 'plugin' : 'mod';
       const [catalog, files] = await Promise.all([
-        api<{ configured: boolean; minecraftVersion?: string; projects: CurseForgeProject[] }>(`/api/servers/${server.id}/content/search?kind=${kind}&query=${encodeURIComponent(search)}`),
-        api<FileEntry[]>(`/api/servers/${server.id}/content/installed?kind=${installedKind}`),
+        api<{ configured: boolean; minecraftVersion?: string; projects: CurseForgeProject[] }>(`/api/servers/${server.id}/content/search?kind=${kind}&query=${encodeURIComponent(search)}`, { signal: request.signal }),
+        kind === 'modpack' ? [] : api<FileEntry[]>(`/api/servers/${server.id}/content/installed?kind=${kind}`, { signal: request.signal }),
       ]);
+      if (request.signal.aborted) return;
       setProjects(catalog.projects); setInstalled(files); setConfigured(catalog.configured); setMinecraftVersion(catalog.minecraftVersion ?? 'version non détectée');
-    } catch (err) { setError((err as Error).message); }
-    finally { setLoading(false); }
+    } catch (err) { if (!request.signal.aborted) setError((err as Error).message); }
+    finally { if (!request.signal.aborted) setLoading(false); }
   }, [kind, server.id]);
-  useEffect(() => { setQuery(''); setMessage(''); void load(''); }, [load]);
+  useEffect(() => {
+    setQuery(''); setMessage(''); void load('');
+    return () => pendingSearch.current?.abort();
+  }, [load]);
   async function search(event: FormEvent<HTMLFormElement>) { event.preventDefault(); await load(query.trim()); }
   async function install(project: CurseForgeProject) {
+    const search = pendingSearch.current;
     setBusy(String(project.id)); setError(''); setMessage('');
     try {
-      const result = await api<{ restartRequired: boolean; startRequired?: boolean; message?: string }>(`/api/servers/${server.id}/content/install`, { method: 'POST', body: JSON.stringify({ kind, projectId: project.id, slug: project.slug }) });
-      setMessage(result.message ?? `${project.title} est installé.${result.restartRequired ? ' Redémarrez le serveur pour l’activer.' : ''}`); await load(query.trim());
+      const result = await api<{ restartRequired: boolean; startRequired?: boolean; message?: string }>(`/api/servers/${server.id}/content/install`, { method: 'POST', body: JSON.stringify({ kind, projectId: project.id, slug: project.slug, mainFileId: project.mainFileId }) });
+      setMessage(result.message ?? `${project.title} est installé.${result.restartRequired ? ' Redémarrez le serveur pour l’activer.' : ''}`);
+      if (!search?.signal.aborted && kind !== 'modpack') await load(query.trim());
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(''); }
   }
   async function remove(item: FileEntry) {
     if (!confirm(`Supprimer « ${item.name} » ?`)) return;
+    const search = pendingSearch.current;
     const installedKind = kind === 'plugin' ? 'plugin' : 'mod';
-    try { await api(`/api/servers/${server.id}/content/installed`, { method: 'DELETE', body: JSON.stringify({ kind: installedKind, filename: item.name }) }); await load(query.trim()); }
+    try { await api(`/api/servers/${server.id}/content/installed`, { method: 'DELETE', body: JSON.stringify({ kind: installedKind, filename: item.name }) }); if (!search?.signal.aborted) await load(query.trim()); }
     catch (err) { setError((err as Error).message); }
   }
   return <section className="content-panel extensions-panel">
@@ -293,7 +303,7 @@ function ContentPanel({ server }: { server: Server }) {
     {error && <div className="alert">{error}</div>}{!configured && <div className="modpack-warning">Ajoutez <code>CURSEFORGE_API_KEY='votre-clé'</code> dans <code>.env</code>, puis relancez Padock pour activer le catalogue.</div>}{message && <div className="success-banner">{message}</div>}
     {kind !== 'modpack' && <div className="installed-block"><div className="subhead"><strong>{kind === 'plugin' ? 'Plugins' : 'Mods'} installés</strong><span>{installed.length}</span></div><div className="installed-list">{installed.map((item) => <div key={item.path}><span>◆</span><strong>{item.name}</strong><small>{formatBytes(item.size)}</small><button className="table-action" onClick={() => remove(item)}>Supprimer</button></div>)}{!installed.length && <p>Aucune extension installée.</p>}</div></div>}
     {kind === 'modpack' && <div className="modpack-warning">Une sauvegarde automatique sera créée avant l’installation. Le serveur doit être arrêté.</div>}
-    <div className="extension-grid">{projects.map((project) => <article key={project.id}>{project.iconUrl ? <img src={project.iconUrl} alt="" loading="lazy"/> : <div className="extension-placeholder">◆</div>}<div className="extension-copy"><strong>{project.title}</strong><small>par {project.author} · {formatDownloads(project.downloads)} téléchargements</small><p>{project.description}</p></div><button className="primary" disabled={!!busy || (kind === 'modpack' && server.status !== 'stopped')} onClick={() => install(project)}>{busy === String(project.id) ? 'Installation…' : 'Installer'}</button></article>)}{!loading && !projects.length && <p className="panel-empty">Aucun contenu compatible trouvé.</p>}</div>
+    <div className="extension-grid">{projects.map((project) => <article key={project.id}>{project.iconUrl ? <img src={project.iconUrl} alt="" loading="lazy"/> : <div className="extension-placeholder">◆</div>}<div className="extension-copy"><strong>{project.title}</strong><small>par {project.author} · {formatDownloads(project.downloads)} téléchargements</small><p>{project.description}</p></div><button className="primary" disabled={!!busy || (kind === 'modpack' && server.status !== 'stopped')} onClick={() => install(project)}>{busy === String(project.id) ? 'Installation…' : 'Installer'}</button></article>)}{!loading && !error && configured && !projects.length && <p className="panel-empty">Aucun contenu compatible trouvé.</p>}</div>
     <p className="source-note">CurseForge fournit le catalogue et l’image Minecraft installe automatiquement le modpack, ses mods et son loader exact.</p>
   </section>;
 }

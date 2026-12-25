@@ -689,6 +689,13 @@ CURSEFORGE_API_KEY='clé-complète-avec-caractères-spéciaux'
 
 Conservez les apostrophes simples et redéployez `padock` ainsi que `agent`. Les modpacks sans server pack officiel sont volontairement masqués et ne peuvent pas être installés automatiquement.
 
+Pour contrôler le catalogue, ouvrez **Créer un serveur → Minecraft**, cochez **Installer directement un modpack CurseForge** puis choisissez **Automatique** et `LATEST`. Les packs populaires doivent apparaître sans lancer de recherche. Sélectionnez un pack pour voir le loader et la version qui seront réellement installés.
+
+- **Clé non configurée** : vérifiez la variable `CURSEFORGE_API_KEY` du service `padock` dans Dokploy. Modifier le `.env` sur votre ordinateur ne modifie pas le conteneur distant.
+- **HTTP 401 ou 403** : vérifiez la clé et ses autorisations dans la [console CurseForge](https://console.curseforge.com/). Conservez tous les caractères, y compris les `/` et les `$`. Ne publiez pas la clé dans les journaux.
+- **Limite de requêtes** : attendez avant de relancer la recherche.
+- **Aucun pack serveur officiel trouvé** : retirez les filtres de version et de loader et vérifiez que l’auteur publie un ZIP serveur pour ce pack.
+
 ### Une création, sauvegarde ou restauration reste bloquée
 
 Ouvrez **Opérations** dans Padock :

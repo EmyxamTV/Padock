@@ -101,7 +101,9 @@ Le Panel écoute sur le port `3000` et le SFTP sur le port `2022`. La première 
 
 La clé CurseForge se crée dans la [console développeur CurseForge](https://console.curseforge.com/). Copiez-la intégralement entre apostrophes simples dans `.env`. Elles protègent les caractères spéciaux tels que `$`, `#`, `!` et `&` : ne doublez pas les `$` et n’ajoutez aucun antislash. Après une modification du fichier, appliquez-la avec `docker compose up -d --force-recreate padock agent`. Sans clé, toutes les fonctions du Panel restent disponibles sauf le catalogue et l’installation CurseForge.
 
-Lorsqu’un modpack est choisi pendant la création, Padock récupère le `serverPackFileId` du fichier compatible, télécharge le server pack officiel, vérifie son empreinte SHA-1 ou MD5, puis prépare le conteneur avec `GENERIC_PACK`. Pour un serveur existant, Padock crée d’abord une sauvegarde avant de le reconfigurer. Le monde n’est pas supprimé.
+Dans la fenêtre de création, cochez **Installer directement un modpack CurseForge** pour afficher les packs populaires. Le choix **Automatique** recherche parmi Forge, Fabric et NeoForge. Laissez `LATEST` ou un champ vide pour ne pas imposer de version Minecraft. Vous pouvez aussi sélectionner un loader ou une version précise avant de rechercher un titre.
+
+Padock conserve l’identifiant du fichier choisi et vérifie son `serverPackFileId` à l’installation. Il télécharge le server pack officiel, vérifie son empreinte SHA-1 ou MD5, puis prépare le conteneur avec `GENERIC_PACK`. Pour un serveur existant, Padock crée d’abord une sauvegarde avant de le reconfigurer. Le monde n’est pas supprimé.
 
 Un projet sans server pack ZIP est refusé proprement. Padock ne retombe pas sur le pack client. L’archive serveur reste stockée dans `.padock/server-packs` dans les données du serveur et est appliquée au premier démarrage.
 

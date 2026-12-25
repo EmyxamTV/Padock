@@ -124,7 +124,7 @@ const serverSchema = z.object({
   port: z.number().int().min(1024).max(65535).optional(),
   ownerId: z.string().optional(),
   subdomain: z.string().trim().toLowerCase().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/).optional(),
-  modpack: z.object({ projectId: z.number().int().positive(), slug: z.string().regex(/^[a-z0-9-]{2,100}$/i) }).optional(),
+  modpack: z.object({ projectId: z.number().int().positive(), slug: z.string().regex(/^[a-z0-9-]{2,100}$/i), mainFileId: z.number().int().positive().optional() }).optional(),
   steamGameId: z.string().regex(/^[a-z0-9-]{2,50}$/).optional(),
 })
   .refine((value) => value.platform !== 'steamcmd' || value.software === 'STEAMCMD' && Boolean(value.steamGameId), { message: 'Choisissez un jeu SteamCMD.', path: ['steamGameId'] })
@@ -656,7 +656,7 @@ app.get('/api/steam/games', { preHandler: [auth, requirePanelPermission('servers
 
 app.get('/api/curseforge/modpacks', { preHandler: [auth, requirePanelPermission('servers.create')] }, async (request, reply) => {
   const parsed = z.object({
-    software: z.enum(['FABRIC', 'FORGE', 'NEOFORGE']),
+    software: z.enum(['AUTO', 'FABRIC', 'FORGE', 'NEOFORGE']).default('AUTO'),
     version: z.string().trim().min(1).max(30).default('LATEST'),
     query: z.string().trim().max(100).default(''),
   }).safeParse(request.query);
@@ -1137,14 +1137,16 @@ app.get('/api/servers/:id/content/installed', { preHandler: auth }, async (reque
 app.post('/api/servers/:id/content/install', { preHandler: auth }, async (request, reply) => {
   const server = authorizedServer(request, reply, (request.params as { id: string }).id, 'content.manage'); if (!server) return;
   if (server.platform !== 'minecraft') return reply.code(409).send({ error: 'Réservé à Minecraft.' });
-  const parsed = z.object({ kind: z.enum(['plugin', 'mod', 'modpack']), projectId: z.number().int().positive(), slug: z.string().max(100).optional() }).safeParse(request.body);
+  const parsed = z.object({ kind: z.enum(['plugin', 'mod', 'modpack']), projectId: z.number().int().positive(), slug: z.string().max(100).optional(), mainFileId: z.number().int().positive().optional() }).safeParse(request.body);
   if (!parsed.success) return reply.code(400).send({ error: 'Projet CurseForge invalide.' });
   if (parsed.data.kind === 'modpack' && (await statusFor(server)) !== 'stopped') return reply.code(409).send({ error: 'Arrêtez le serveur avant d’installer un modpack.' });
   const client = clientFor(server);
   const minecraftVersion = await runtimeVersion(server);
   if (parsed.data.kind === 'modpack') {
     if (!parsed.data.slug) return reply.code(400).send({ error: 'Slug CurseForge manquant.' });
-    const job = await enqueueJob(makeJob('content.modpack', currentUser(request)?.id, server.id, server.nodeId, { projectId: parsed.data.projectId, slug: parsed.data.slug }));
+    const job = await enqueueJob(makeJob('content.modpack', currentUser(request)?.id, server.id, server.nodeId, {
+      projectId: parsed.data.projectId, slug: parsed.data.slug, mainFileId: parsed.data.mainFileId, minecraftVersion,
+    }));
     void runJob(job.id); return reply.code(202).send({ installed: [], restartRequired: false, startRequired: true, job: publicJob(job), message: 'Installation du server pack lancée en arrière-plan.' });
   }
   const resolved = await resolveCurseForgeFiles(server, parsed.data.kind, parsed.data.projectId, minecraftVersion);
@@ -1759,8 +1761,8 @@ async function executePanelJob(id: string): Promise<Record<string, unknown>> {
   if (job.kind === 'server.create') {
     const node = store.snapshot.nodes.find((item) => item.id === server.nodeId); if (!node) throw new Error('Nœud introuvable.');
     await updateJob(id, 10, 'Préparation de l’installation');
-    const modpackInput = job.payload.modpack as { projectId: number; slug: string } | undefined;
-    const pack = modpackInput ? await resolveCurseForgeModpack(server, modpackInput.projectId, modpackInput.slug, server.version.toUpperCase() === 'LATEST' ? undefined : server.version) : undefined;
+    const modpackInput = job.payload.modpack as { projectId: number; slug: string; mainFileId?: number } | undefined;
+    const pack = modpackInput ? await resolveCurseForgeModpack(server, modpackInput.projectId, modpackInput.slug, server.version.toUpperCase() === 'LATEST' ? undefined : server.version, modpackInput.mainFileId) : undefined;
     if (pack && pack.minecraftVersion !== server.version) await store.update((draft) => { const item = draft.servers.find((entry) => entry.id === server.id); if (item) item.version = pack.minecraftVersion; });
     const current = await new NodeClient(node).state(server).catch(() => ({ status: 'missing' as const }));
     await updateJob(id, 45, pack ? `Installation du server pack ${pack.filename}` : server.platform === 'steamcmd' ? `Installation SteamCMD de ${server.steam?.gameName ?? 'ce jeu'}` : server.platform === 'fastermp' ? 'Préparation du conteneur FasterMP' : server.platform === 'sixm' ? 'Préparation du conteneur SixM' : 'Création du conteneur Minecraft');
@@ -1801,10 +1803,12 @@ async function executePanelJob(id: string): Promise<Record<string, unknown>> {
     await recordAudit(job.userId, 'server.upgrade', 'server', server.id, { from: original, to: input, rollbackBackup: backup.id }); return { ...input, rollbackBackup: backup.id };
   }
   if (job.kind === 'content.modpack') {
-    const input = job.payload as { projectId: number; slug: string };
+    const input = job.payload as { projectId: number; slug: string; mainFileId?: number; minecraftVersion?: string };
     await updateJob(id, 5, 'Sauvegarde avant mise à jour'); await clientFor(server).createBackup(server, `pre-curseforge-${input.slug}`);
-    await updateJob(id, 20, 'Résolution du server pack CurseForge'); const pack = await resolveCurseForgeModpack(server, input.projectId, input.slug, server.version.toUpperCase() === 'LATEST' ? undefined : server.version);
-    await updateJob(id, 40, `Installation de ${pack.filename}`); await clientFor(server).configureCurseForgeModpack(server, pack);
+    await updateJob(id, 20, 'Résolution du server pack CurseForge');
+    const version = input.minecraftVersion ?? (server.version.toUpperCase() === 'LATEST' ? undefined : server.version);
+    const pack = await resolveCurseForgeModpack(server, input.projectId, input.slug, version, input.mainFileId);
+    await updateJob(id, 40, `Installation de ${pack.filename}`); await clientFor(server).configureCurseForgeModpack({ ...server, version: pack.minecraftVersion }, pack);
     await store.update((draft) => { const item = draft.servers.find((entry) => entry.id === server.id); if (item) item.version = pack.minecraftVersion; });
     await recordAudit(job.userId, 'content.modpack_configure', 'server', server.id, { projectId: pack.projectId, fileId: pack.fileId }); return { filename: pack.filename };
   }

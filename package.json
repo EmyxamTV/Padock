@@ -22,6 +22,7 @@
     "test:performance": "npm run build && node scripts/performance-smoke.mjs",
     "test:runtime": "npm run build && node scripts/runtime-optimization-smoke.mjs",
     "test:minecraft-optimization": "npm run build && node scripts/minecraft-optimization-smoke.mjs",
+    "test:curseforge": "npm run build && node scripts/curseforge-smoke.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.agent.json && tsc --noEmit -p tsconfig.web.json"
   },
   "dependencies": {

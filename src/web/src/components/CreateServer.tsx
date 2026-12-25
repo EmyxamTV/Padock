@@ -1,4 +1,4 @@
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type CurseForgeProject, type GatewayStatus, type NetworkAllocation, type NodeRecord, type Server, type ServerTemplate, type SteamGamePreset } from '../api';
 
 type Platform = Server['platform'];
@@ -34,6 +34,9 @@ export function CreateServer({ onImported, gateway, servers, nodes, users, busy,
   const [loading, setLoading] = useState(false);
   const [configured, setConfigured] = useState(true);
   const [catalogError, setCatalogError] = useState('');
+  const [searchLoader, setSearchLoader] = useState('AUTO');
+  const pendingSearch = useRef<AbortController | null>(null);
+  const searchTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     void Promise.all([
@@ -74,12 +77,17 @@ export function CreateServer({ onImported, gateway, servers, nodes, users, busy,
     } else if (compatibleAllocations.length) setAllocationError('');
   }, [allocationId, allocations.length, allocationsLoading, compatibleAllocations, platform, steamGame]);
 
-  function resetCatalog() { setProjects([]); setSelected(undefined); setSearched(false); setCatalogError(''); }
+  function resetCatalog() {
+    window.clearTimeout(searchTimer.current);
+    pendingSearch.current?.abort();
+    setProjects([]); setSelected(undefined); setSearched(false); setCatalogError(''); setConfigured(true); setLoading(false);
+  }
   function changeName(value: string) {
     setName(value);
     if (!subdomainEdited) setSubdomain(toSubdomain(value));
   }
   function changePlatform(value: Platform) {
+    if (value === platform) return;
     setPlatform(value); setAllocationId(''); resetCatalog();
     if (value === 'sixm' || value === 'fastermp') {
       setPublishDomain(false); setWithModpack(false);
@@ -112,7 +120,7 @@ export function CreateServer({ onImported, gateway, servers, nodes, users, busy,
   function toggleModpack(enabled: boolean) {
     setWithModpack(enabled); resetCatalog();
     if (enabled) {
-      if (!moddedSoftware.includes(software)) setSoftware('NEOFORGE');
+      setSearchLoader(moddedSoftware.includes(software) ? software : 'AUTO');
       setMemoryMb((value) => Math.max(value, 6144));
       setCpuPercent((value) => Math.max(value, 200));
       setDiskMb((value) => Math.max(value, 16384));
@@ -127,21 +135,34 @@ export function CreateServer({ onImported, gateway, servers, nodes, users, busy,
   }
   function applyRecommendation(project = selected) {
     if (!project) return;
-    if (project.minecraftVersion) setVersion(project.minecraftVersion);
     if (project.recommendedMemoryMb) setMemoryMb(project.recommendedMemoryMb);
     if (project.recommendedDiskMb) setDiskMb(project.recommendedDiskMb);
   }
   function chooseProject(project: CurseForgeProject) { setSelected(project); applyRecommendation(project); }
 
-  async function searchCatalog() {
-    if (!withModpack || loading) return;
-    setLoading(true); setCatalogError(''); setSelected(undefined);
+  const searchCatalog = useCallback(async () => {
+    if (platform !== 'minecraft' || !withModpack) return;
+    window.clearTimeout(searchTimer.current);
+    pendingSearch.current?.abort();
+    const request = new AbortController();
+    pendingSearch.current = request;
+    setLoading(true); setSearched(false); setCatalogError(''); setSelected(undefined); setProjects([]); setConfigured(true);
     try {
-      const result = await api<{ configured: boolean; projects: CurseForgeProject[] }>(`/api/curseforge/modpacks?software=${software}&version=${encodeURIComponent(version)}&query=${encodeURIComponent(query.trim())}`);
+      const params = new URLSearchParams({ software: searchLoader, version: version.trim() || 'LATEST', query: query.trim() });
+      const result = await api<{ configured: boolean; projects: CurseForgeProject[] }>(`/api/curseforge/modpacks?${params}`, { signal: request.signal });
+      if (request.signal.aborted) return;
+      if (!Array.isArray(result.projects)) throw new Error('Le catalogue CurseForge a renvoyé une réponse invalide.');
       setConfigured(result.configured); setProjects(result.projects); setSearched(true);
-    } catch (error) { setCatalogError((error as Error).message); setProjects([]); setSearched(true); }
-    finally { setLoading(false); }
-  }
+    } catch (error) {
+      if (!request.signal.aborted) setCatalogError((error as Error).message);
+    } finally { if (!request.signal.aborted) setLoading(false); }
+  }, [platform, withModpack, searchLoader, version, query]);
+
+  useEffect(() => {
+    if (platform !== 'minecraft' || !withModpack) return;
+    searchTimer.current = window.setTimeout(() => void searchCatalog(), query ? 450 : 250);
+    return () => { window.clearTimeout(searchTimer.current); pendingSearch.current?.abort(); };
+  }, [platform, withModpack, query, searchCatalog]);
   function searchOnEnter(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key !== 'Enter') return;
     event.preventDefault(); void searchCatalog();
@@ -197,10 +218,17 @@ export function CreateServer({ onImported, gateway, servers, nodes, users, busy,
 
       {platform === 'minecraft' ? <>
         <div className="form-row">
-          <label>Logiciel<select name="software" value={software} onChange={(event) => changeSoftware(event.target.value as MinecraftSoftware)}><option>PAPER</option><option>VANILLA</option><option>PURPUR</option><option>FABRIC</option><option>FORGE</option><option>NEOFORGE</option><option value="CUSTOM">Jar personnalisé</option></select></label>
+          {withModpack ? <>
+            <label>Loader du modpack<select value={searchLoader} onChange={(event) => { resetCatalog(); setSearchLoader(event.target.value); }}>
+              <option value="AUTO">Automatique · tous les loaders</option>
+              <option value="FORGE">Forge</option><option value="FABRIC">Fabric</option><option value="NEOFORGE">NeoForge</option>
+            </select></label>
+            <input type="hidden" name="software" value={selected?.software ?? ''} />
+            <input type="hidden" name="version" value={selected?.minecraftVersion ?? ''} />
+          </> : <label>Logiciel<select name="software" value={software} onChange={(event) => changeSoftware(event.target.value as MinecraftSoftware)}><option>PAPER</option><option>VANILLA</option><option>PURPUR</option><option>FABRIC</option><option>FORGE</option><option>NEOFORGE</option><option value="CUSTOM">Jar personnalisé</option></select></label>}
           {software === 'CUSTOM'
             ? <><label>Jar du serveur<span className="readonly-field">Choisi après la création</span><small>Importez vos fichiers (dont le jar) puis définissez-le comme jar du serveur dans le gestionnaire de fichiers.</small></label><input type="hidden" name="version" value="CUSTOM" /></>
-            : <label>Version Minecraft<input name="version" value={version} onChange={(event) => changeVersion(event.target.value)} required /></label>}
+            : <label>{withModpack ? 'Filtrer par version Minecraft' : 'Version Minecraft'}<input name={withModpack ? undefined : 'version'} value={version} onChange={(event) => changeVersion(event.target.value)} placeholder={withModpack ? 'Toutes les versions' : 'LATEST'} maxLength={30} required={!withModpack} /></label>}
         </div>
         <label className="modpack-toggle"><input type="checkbox" checked={withModpack} disabled={software === 'CUSTOM'} onChange={(event) => toggleModpack(event.target.checked)} /><span><strong>Installer directement un modpack CurseForge</strong><small>Padock téléchargera et appliquera le server pack officiel fourni par l’auteur.</small></span></label>
       </> : platform === 'fastermp' ? <>
@@ -229,22 +257,24 @@ export function CreateServer({ onImported, gateway, servers, nodes, users, busy,
       </>}
 
       {platform === 'minecraft' && withModpack && <section className="create-modpack-picker">
-        <div className="picker-head"><div><strong>Choisir le modpack</strong><small>{software} · {version}</small></div>{selected && <span className="selected-pack">✓ {selected.title}</span>}</div>
-        {!configured && <div className="modpack-warning">La clé API CurseForge n’est pas configurée.</div>}
-        {catalogError && <div className="alert">{catalogError}</div>}
-        <div className="modpack-search"><input value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={searchOnEnter} placeholder="Rechercher All the Mods, Better MC…" /><button type="button" className="secondary" onClick={() => void searchCatalog()} disabled={loading}>{loading ? 'Recherche…' : 'Rechercher'}</button></div>
-        <div className="modpack-results">
-          {projects.slice(0, 8).map((project) => <button type="button" key={project.id} className={selected?.id === project.id ? 'modpack-result active' : 'modpack-result'} aria-label={`Sélectionner ${project.title}`} aria-pressed={selected?.id === project.id} onClick={() => chooseProject(project)}>
+        <div className="picker-head"><div><strong>{query.trim() ? 'Résultats CurseForge' : 'Modpacks populaires'}</strong><small>{searchLoader === 'AUTO' ? 'Forge, Fabric et NeoForge' : searchLoader} · {!version.trim() || version.trim().toUpperCase() === 'LATEST' ? 'Toutes les versions' : version}</small></div>{selected && <span className="selected-pack">✓ {selected.title}</span>}</div>
+        {!configured && <div className="modpack-warning" role="alert">La clé CURSEFORGE_API_KEY n’est pas configurée sur le service padock.</div>}
+        {catalogError && <div className="alert" role="alert">{catalogError}</div>}
+        <div className="modpack-search"><input value={query} onChange={(event) => { resetCatalog(); setQuery(event.target.value); }} onKeyDown={searchOnEnter} aria-label="Rechercher un modpack CurseForge" maxLength={100} placeholder="Rechercher All the Mods, Better MC…" /><button type="button" className="secondary" onClick={() => void searchCatalog()} disabled={loading}>{loading ? 'Recherche…' : 'Rechercher'}</button></div>
+        <div className="modpack-results" aria-live="polite">
+          {!searched && !catalogError && <p role="status">Recherche des packs serveur sur CurseForge…</p>}
+          {projects.map((project) => <button type="button" key={project.id} className={selected?.id === project.id ? 'modpack-result active' : 'modpack-result'} aria-label={`Sélectionner ${project.title}`} aria-pressed={selected?.id === project.id} onClick={() => chooseProject(project)}>
             {project.iconUrl ? <img src={project.iconUrl} alt="" loading="lazy" /> : <span className="extension-placeholder">◆</span>}
-            <span><strong>{project.title}</strong><small>par {project.author} · {formatDownloads(project.downloads)} téléchargements</small><em>{project.description}</em><i className="pack-compat">SERVER PACK · MC {project.minecraftVersion ?? version} · {formatMegabytes(project.recommendedMemoryMb ?? 6144)} RAM</i></span>
+            <span><strong>{project.title}</strong><small>par {project.author} · {formatDownloads(project.downloads)} téléchargements</small><em>{project.description}</em><i className="pack-compat">{project.software} · MC {project.minecraftVersion} · {formatMegabytes(project.recommendedMemoryMb ?? 6144)} RAM</i></span>
             <b>{selected?.id === project.id ? 'Sélectionné' : 'Choisir'}</b>
           </button>)}
-          {searched && !loading && !projects.length && configured && <p>Aucun server pack officiel compatible n’est disponible pour ce loader et cette version Minecraft.</p>}
+          {searched && !loading && !catalogError && !projects.length && configured && <p>Aucun pack serveur officiel trouvé. Essayez un autre nom, le loader automatique ou la version LATEST.</p>}
         </div>
         <p className="picker-hint">Le catalogue masque automatiquement les modpacks sans server pack ZIP officiel. L’archive est téléchargée et vérifiée avant la création du conteneur.</p>
         {version.toUpperCase() === 'LATEST' && <p className="picker-hint">Conseil : indiquez une version Minecraft précise pour filtrer les packs compatibles.</p>}
-        {selected && <div className={`resource-recommendation ${belowRecommendation ? 'warning' : ''}`}><div><strong>{belowRecommendation ? 'Ressources inférieures à la recommandation' : 'Configuration recommandée appliquée'}</strong><span>{selected.minecraftVersion ? `Minecraft ${selected.minecraftVersion} · ` : ''}{formatMegabytes(selected.recommendedMemoryMb ?? memoryMb)} RAM · {formatMegabytes(selected.recommendedDiskMb ?? diskMb)} disque</span></div><button type="button" className="secondary compact" disabled={!belowRecommendation} onClick={() => applyRecommendation()}>{belowRecommendation ? 'Appliquer' : 'Appliquée'}</button></div>}
+        {selected && <div className={`resource-recommendation ${belowRecommendation ? 'warning' : ''}`}><div><strong>{belowRecommendation ? 'Ressources inférieures à la recommandation' : 'Configuration recommandée appliquée'}</strong><span>{selected.software} · {selected.minecraftVersion ? `Minecraft ${selected.minecraftVersion} · ` : ''}{formatMegabytes(selected.recommendedMemoryMb ?? memoryMb)} RAM · {formatMegabytes(selected.recommendedDiskMb ?? diskMb)} disque</span></div><button type="button" className="secondary compact" disabled={!belowRecommendation} onClick={() => applyRecommendation()}>{belowRecommendation ? 'Appliquer' : 'Appliquée'}</button></div>}
         <input type="hidden" name="modpackProjectId" value={selected?.id ?? ''} />
+        <input type="hidden" name="modpackMainFileId" value={selected?.mainFileId ?? ''} />
         <input type="hidden" name="modpackSlug" value={selected?.slug ?? ''} />
       </section>}
 

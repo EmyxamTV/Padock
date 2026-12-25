@@ -266,6 +266,8 @@ export interface ServerSchedule {
 
 export interface CurseForgeProject {
   id: number;
+  software?: 'FORGE' | 'FABRIC' | 'NEOFORGE';
+  mainFileId?: number;
   slug: string;
   title: string;
   description: string;

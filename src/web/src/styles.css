@@ -116,6 +116,12 @@ main td{font-size:13px;line-height:1.5}
 @media(max-width:520px){.platform-picker{grid-template-columns:1fr}}
 .create-server-modal label>small,.create-server-modal .hint,.create-server-modal .resource-recommendation span,.create-server-modal .steam-runtime-summary span{font-size:12px;line-height:1.5;color:#a7a9b6}
 .create-server-modal .modpack-warning{margin-bottom:10px;font-size:13px;line-height:1.5}
+.create-modpack-picker .modpack-results>p,.create-modpack-picker .picker-hint,.create-modpack-picker .picker-head small{font-size:12px;line-height:1.5;color:#b1b5c7}
+.create-modpack-picker .modpack-result strong{font-size:13px}
+.create-modpack-picker .modpack-result small,.create-modpack-picker .modpack-result em,.create-modpack-picker .modpack-result b{font-size:11px;line-height:1.4}
+.create-modpack-picker .modpack-result small,.create-modpack-picker .modpack-result em{color:#aaafc2}
+.create-modpack-picker .pack-compat{white-space:normal;overflow-wrap:anywhere}
+.create-modpack-picker .modpack-search input{min-width:0}
 .create-server-modal .resource-recommendation.warning span{color:#c6b183}
 .create-server-modal .resource-recommendation button{font-size:12px;flex-shrink:0}
 .optimization-panel p,.optimization-panel small,.optimization-panel .properties-actions span{font-size:13px;line-height:1.6;color:#a7a9b6}.optimization-panel label{display:block;max-width:420px}.optimization-panel select{margin-top:8px}.optimization-panel details{margin-top:20px;padding-top:16px;border-top:1px solid #30323e}.optimization-panel summary{cursor:pointer;font-size:14px;color:#d5d2e5}.optimization-panel a{font-size:13px;color:#b5a9ff}
